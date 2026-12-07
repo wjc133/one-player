@@ -20,8 +20,9 @@ export function createSafeStorage(
         return null
       }
     },
-    setItem(key: string, value: string) {
+    setItem(key: string, value: string, requirePersistence = false) {
       if (unreadable.has(key)) {
+        if (requirePersistence) throw new Error('无法读取本地存储')
         pending.set(key, value)
         return
       }
@@ -29,6 +30,7 @@ export function createSafeStorage(
         getStorage().setItem(key, value)
         pending.delete(key)
       } catch (error) {
+        if (requirePersistence) throw error
         pending.set(key, value)
         onError(error)
       }

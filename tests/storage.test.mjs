@@ -44,6 +44,25 @@ test('quota failures retain session changes and later successful writes resume p
   assert.equal(failures.length, 1)
 })
 
+test('a persistence-required write leaves the prior value available and can be retried', () => {
+  let persisted = 'original'
+  let full = true
+  const storage = createSafeStorage(() => ({
+    getItem: () => persisted,
+    setItem(_key, value) {
+      if (full) throw new DOMException('Quota exceeded', 'QuotaExceededError')
+      persisted = value
+    },
+    removeItem() {},
+  }))
+
+  assert.throws(() => storage.setItem('album', 'edited', true), { name: 'QuotaExceededError' })
+  assert.equal(storage.getItem('album'), 'original')
+  full = false
+  storage.setItem('album', 'edited', true)
+  assert.equal(storage.getItem('album'), 'edited')
+})
+
 test('failed cleanup hides removed values for this session without deleting persisted data', () => {
   const persisted = new Map([['legacy', 'existing playlist']])
   const storage = createSafeStorage(() => ({

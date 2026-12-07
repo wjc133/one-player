@@ -98,6 +98,7 @@ import {
   searchMusic,
 } from './lib/providers'
 import { AlbumGrid } from './components/AlbumGrid'
+import { AlbumTrackEditor } from './components/AlbumTrackEditor'
 import { ArtistPage, ArtistResults } from './components/ArtistSearch'
 import { SourceRuntime } from './lib/sourceRuntime'
 import { updateSourceFromUrl } from './lib/sourceUpdater'
@@ -107,13 +108,24 @@ import { UpdateNotes } from './components/UpdateNotes'
 import { useAppUpdater } from './lib/useAppUpdater'
 import { useDesktopIntegration } from './lib/useDesktopIntegration'
 import {
+  createAlbumQueue,
   getActiveLyricIndex,
   getNextTrackAfterFailure,
   insertTrackNext,
+  isSameQueueTrack,
   isSameTrack,
   playbackTrackKey,
   seekAudio,
 } from './lib/playback'
+import {
+  albumCollectionKey,
+  getAlbumTrackGroups,
+  normalizeSavedAlbums,
+  savedAlbumDetail,
+  saveAlbumTrackGroups,
+  updateSavedAlbumFromProvider,
+  type AlbumTrackGroup,
+} from './lib/albumTracks'
 import {
   getLoopSeekTarget,
   getLyricRanges,
@@ -346,26 +358,8 @@ const loadFavoriteAlbums = (): SavedAlbum[] => {
     FAVORITE_ALBUMS_STORAGE_KEY,
     [],
   )
-  if (!Array.isArray(albums)) return []
-  return albums.map((item): SavedAlbum => {
-    if ('album' in item) {
-      return {
-        album: item.album,
-        tracks: Array.isArray(item.tracks) ? item.tracks : [],
-        savedAt: item.savedAt || Date.now(),
-        coverDataUrl: item.coverDataUrl,
-      }
-    }
-    return {
-      album: item,
-      tracks: [],
-      savedAt: Date.now(),
-    }
-  })
+  return Array.isArray(albums) ? normalizeSavedAlbums(albums) : []
 }
-
-const albumCollectionKey = (album: AlbumSummary) =>
-  `${album.source}:${album.id || album.albumMid || `${album.singer}:${album.name}`}`
 
 const createShuffledQueue = (
   tracks: MusicTrack[],
@@ -382,7 +376,7 @@ const createShuffledQueue = (
   }
   if (firstTrack) {
     const firstIndex = shuffled.findIndex((track) =>
-      isSameTrack(track, firstTrack),
+      isSameQueueTrack(track, firstTrack),
     )
     if (firstIndex > 0) {
       shuffled.unshift(...shuffled.splice(firstIndex, 1))
@@ -391,7 +385,7 @@ const createShuffledQueue = (
   if (
     avoidFirstTrack &&
     shuffled.length > 1 &&
-    isSameTrack(shuffled[0], avoidFirstTrack)
+    isSameQueueTrack(shuffled[0], avoidFirstTrack)
   ) {
     ;[shuffled[0], shuffled[1]] = [shuffled[1], shuffled[0]]
   }
@@ -600,6 +594,17 @@ function App() {
   const [activePlaylistId, setActivePlaylistId] = useState('default')
   const [favoriteAlbums, setFavoriteAlbums] =
     useState<SavedAlbum[]>(loadFavoriteAlbums)
+  const favoriteAlbumsRef = useRef(favoriteAlbums)
+  const [albumToEdit, setAlbumToEdit] = useState<SavedAlbum | null>(null)
+  const openedAlbumKey = albumDetail ? albumCollectionKey(albumDetail.album) : null
+  const openedFavoriteAlbum = favoriteAlbums.find(
+    ({ album }) => albumCollectionKey(album) === openedAlbumKey,
+  )
+  const visibleAlbumDetail = useMemo(() =>
+    openedFavoriteAlbum && (openedFavoriteAlbum.tracks.length || openedFavoriteAlbum.trackGroups !== undefined)
+      ? savedAlbumDetail(openedFavoriteAlbum)
+      : albumDetail,
+  [albumDetail, openedFavoriteAlbum])
   const [playlistPickerTrack, setPlaylistPickerTrack] =
     useState<MusicTrack | null>(null)
   const [playlistCreateOpen, setPlaylistCreateOpen] = useState(false)
@@ -1087,13 +1092,6 @@ function App() {
   }, [playlistStorageReady])
 
   useEffect(() => {
-    localStore.setItem(
-      FAVORITE_ALBUMS_STORAGE_KEY,
-      JSON.stringify(favoriteAlbums),
-    )
-  }, [favoriteAlbums])
-
-  useEffect(() => {
     let disposed = false
     let stopListening: (() => void) | undefined
     void listen<DownloadProgress>('download-progress', ({ payload }) => {
@@ -1446,6 +1444,30 @@ function App() {
     if (artist) scrollSearchTo(artistPageScroll.current)
   }
 
+  function changeFavoriteAlbums(next: SavedAlbum[], requirePersistence = false) {
+    localStore.setItem(FAVORITE_ALBUMS_STORAGE_KEY, JSON.stringify(next), requirePersistence)
+    favoriteAlbumsRef.current = next
+    setFavoriteAlbums(next)
+  }
+
+  function getEditedAlbumDetail(album: AlbumSummary) {
+    const key = albumCollectionKey(album)
+    const saved = favoriteAlbumsRef.current.find((item) => albumCollectionKey(item.album) === key)
+    return saved?.trackGroups === undefined ? null : savedAlbumDetail(saved)
+  }
+
+  function applyProviderAlbumDetail(detail: AlbumDetail) {
+    setAlbumDetail(detail)
+    const key = albumCollectionKey(detail.album)
+    const current = favoriteAlbumsRef.current
+    const saved = current.find((item) => albumCollectionKey(item.album) === key)
+    if (!saved) return
+    changeFavoriteAlbums(current.map((item) =>
+      item === saved ? updateSavedAlbumFromProvider(item, detail) : item,
+    ))
+    if (!saved.coverDataUrl) void cacheFavoriteAlbumCover(detail.album)
+  }
+
   async function openAlbum(album: AlbumSummary, fromArtist = false) {
     if (fromArtist) {
       artistPageScroll.current = contentScrollRef.current?.scrollTop ?? 0
@@ -1453,53 +1475,21 @@ function App() {
     }
     const requestId = ++searchRequestRef.current
     setAlbumTarget(album)
-    setAlbumDetail(null)
-    setSearching(true)
+    const editedDetail = getEditedAlbumDetail(album)
+    setAlbumDetail(editedDetail)
+    setSearching(!editedDetail)
     setSearchError('')
+    if (editedDetail) return
     try {
       const detail = await getAlbumDetail(album, settingsRef.current)
       if (requestId !== searchRequestRef.current) return
-      setAlbumDetail(detail)
-      const key = albumCollectionKey(detail.album)
-      const savedAlbum = favoriteAlbums.find(
-        (item) => albumCollectionKey(item.album) === key,
-      )
-      if (savedAlbum) {
-        setFavoriteAlbums((current) =>
-          current.map((item) =>
-            albumCollectionKey(item.album) === key
-              ? {
-                  ...item,
-                  album: detail.album,
-                  tracks: detail.list,
-                }
-              : item,
-          ),
-        )
-        if (!savedAlbum.coverDataUrl) {
-          void cacheFavoriteAlbumCover(detail.album)
-        }
-      }
+      applyProviderAlbumDetail(detail)
     } catch (error) {
       if (requestId !== searchRequestRef.current) return
       setAlbumDetail(null)
       setSearchError(error instanceof Error ? error.message : String(error))
     } finally {
       if (requestId === searchRequestRef.current) setSearching(false)
-    }
-  }
-
-  function savedAlbumDetail(savedAlbum: SavedAlbum): AlbumDetail {
-    const cover = savedAlbum.coverDataUrl ?? savedAlbum.album.img
-    return {
-      album: {
-        ...savedAlbum.album,
-        img: cover ?? null,
-      },
-      list: savedAlbum.tracks.map((track) => ({
-        ...track,
-        img: savedAlbum.coverDataUrl ?? track.img,
-      })),
     }
   }
 
@@ -1512,7 +1502,7 @@ function App() {
 
   function openFavoriteAlbum(savedAlbum: SavedAlbum) {
     searchRequestRef.current += 1
-    const detail = savedAlbumDetail(savedAlbum)
+    const hasSavedTrackList = savedAlbum.tracks.length > 0 || savedAlbum.trackGroups !== undefined
     setView('search')
     setProvider(savedAlbum.album.source)
     setSearchMode('album')
@@ -1525,13 +1515,13 @@ function App() {
     setAlbumResults([savedAlbum.album])
     setArtist(null)
     setAlbumTarget(savedAlbum.album)
-    setAlbumDetail(savedAlbum.tracks.length ? detail : null)
+    setAlbumDetail(hasSavedTrackList ? savedAlbumDetail(savedAlbum) : null)
     setSearchError('')
-    setSearching(!savedAlbum.tracks.length)
+    setSearching(!hasSavedTrackList)
     requestAnimationFrame(() => {
       contentScrollRef.current?.scrollTo({ top: 0 })
     })
-    if (!savedAlbum.tracks.length) {
+    if (!hasSavedTrackList) {
       void openAlbum(savedAlbum.album)
     }
   }
@@ -1598,9 +1588,14 @@ function App() {
       if (!album) throw new Error('没有找到该专辑')
 
       setAlbumTarget(album)
+      const editedDetail = getEditedAlbumDetail(album)
+      if (editedDetail) {
+        setAlbumDetail(editedDetail)
+        return
+      }
       const detail = await getAlbumDetail(album, settingsRef.current)
       if (requestId !== searchRequestRef.current) return
-      setAlbumDetail(detail)
+      applyProviderAlbumDetail(detail)
     } catch (error) {
       if (requestId !== searchRequestRef.current) return
       setAlbumDetail(null)
@@ -1872,16 +1867,16 @@ function App() {
 
   function removeTrackFromQueue(track: MusicTrack) {
     const activeQueue = queueRef.current
-    const trackIndex = activeQueue.findIndex((item) => isSameTrack(item, track))
+    const trackIndex = activeQueue.findIndex((item) => isSameQueueTrack(item, track))
     if (trackIndex === -1) return
-    const keepTrack = (item: MusicTrack) => !isSameTrack(item, track)
+    const keepTrack = (item: MusicTrack) => !isSameQueueTrack(item, track)
     const nextQueue = activeQueue.filter(keepTrack)
     const canonicalQueue = orderedQueueRef.current === activeQueue
       ? nextQueue
       : orderedQueueRef.current.filter(keepTrack)
     const attempt = playbackAttemptRef.current
     updatePlaybackQueue(nextQueue, canonicalQueue)
-    if (!attempt || !isSameTrack(attempt.track, track)) return
+    if (!attempt || !isSameQueueTrack(attempt.track, track)) return
 
     const nextTrack = nextQueue[trackIndex]
       ?? (playbackModeRef.current === 'sequence' ? undefined : nextQueue[0])
@@ -1894,6 +1889,15 @@ function App() {
     } else {
       clearCurrentPlayback()
     }
+  }
+
+  function playAlbumTrack(track: MusicTrack, list: MusicTrack[], inOrder = false) {
+    if (inOrder && (playbackModeRef.current === 'random' || playbackModeRef.current === 'one')) {
+      playbackModeRef.current = 'sequence'
+      setPlaybackMode('sequence')
+    }
+    const queue = createAlbumQueue(list)
+    void playTrack(queue[list.indexOf(track)] ?? track, queue)
   }
 
   async function playTrack(
@@ -1956,7 +1960,7 @@ function App() {
     const queue = queueRef.current
     const playbackMode = playbackModeRef.current
     if (!currentTrack || !queue.length) return
-    const index = queue.findIndex((track) => isSameTrack(track, currentTrack))
+    const index = queue.findIndex((track) => isSameQueueTrack(track, currentTrack))
     const isLast = index === queue.length - 1
     const isFirst = index === 0
     const isBoundary = direction === 1 ? isLast : isFirst
@@ -2350,10 +2354,11 @@ function App() {
 
   function toggleFavoriteAlbum(detail: AlbumDetail) {
     const key = albumCollectionKey(detail.album)
-    const exists = favoriteAlbums.some(
+    const current = favoriteAlbumsRef.current
+    const exists = current.some(
       (item) => albumCollectionKey(item.album) === key,
     )
-    setFavoriteAlbums((current) =>
+    changeFavoriteAlbums(
       exists
         ? current.filter((item) => albumCollectionKey(item.album) !== key)
         : [
@@ -2376,6 +2381,18 @@ function App() {
         requestAlbumDownload(detail)
       }
     }
+  }
+
+  function saveAlbumEdits(album: AlbumSummary, groups: AlbumTrackGroup[]) {
+    const key = albumCollectionKey(album)
+    const current = favoriteAlbumsRef.current
+    const saved = current.find((item) => albumCollectionKey(item.album) === key)
+    if (!saved) throw new Error('专辑已取消收藏，请重新收藏后编辑')
+    changeFavoriteAlbums(current.map((item) =>
+      item === saved ? saveAlbumTrackGroups(item, groups) : item,
+    ), true)
+    setAlbumToEdit(null)
+    showToast('已保存专辑曲目')
   }
 
   function getTrackDownloadState(track: MusicTrack): TrackDownloadState {
@@ -2809,7 +2826,7 @@ function App() {
     albumDownloadsInProgress.size > 0 ||
     downloadTasks.some((task) => task.status === 'downloading')
 
-  const trackQueueIndex = currentTrack ? queue.findIndex((track) => isSameTrack(track, currentTrack)) : -1
+  const trackQueueIndex = currentTrack ? queue.findIndex((track) => isSameQueueTrack(track, currentTrack)) : -1
   const desktop = useDesktopIntegration({
     settings,
     setSettings,
@@ -3035,9 +3052,9 @@ function App() {
               settings={settings}
               scrollRootRef={contentScrollRef}
               albumTarget={albumTarget}
-              albumDetail={albumDetail}
+              albumDetail={visibleAlbumDetail}
               favoriteTrackIds={favoriteTrackIds}
-              favoriteAlbums={favoriteAlbums}
+              savedAlbum={openedFavoriteAlbum}
               albumDownloadBusy={
                 albumDetail
                   ? albumDownloadsInProgress.has(
@@ -3055,10 +3072,12 @@ function App() {
               onOpenAlbum={(album) => void openAlbum(album, artist !== null)}
               onOpenTrackAlbum={(track) => void openTrackAlbum(track)}
               onToggleAlbumFavorite={toggleFavoriteAlbum}
+              onEditAlbum={setAlbumToEdit}
               onDownloadAlbum={requestAlbumDownload}
               canChooseDownloadDestination={walkmanDevices.length > 0}
               onCloseAlbum={closeAlbum}
               onPlay={(track, list) => void playTrack(track, list)}
+              onPlayAlbum={playAlbumTrack}
               onFavorite={setPlaylistPickerTrack}
               onDownload={requestTrackDownload}
               getDownloadState={getTrackDownloadState}
@@ -3157,7 +3176,10 @@ function App() {
                             <small>
                               {[
                                 album.publishTime,
-                                album.songCount && `${album.songCount} 首`,
+                                savedAlbum.trackGroups?.length ? `${savedAlbum.trackGroups.length} 碟` : '',
+                                savedAlbum.trackGroups !== undefined
+                                  ? `${savedAlbum.tracks.length} 首`
+                                  : album.songCount && `${album.songCount} 首`,
                               ]
                                 .filter(Boolean)
                                 .join(' · ') || providerNames[album.source]}
@@ -3494,6 +3516,15 @@ function App() {
         />
       )}
 
+      {albumToEdit && (
+        <AlbumTrackEditor
+          album={albumToEdit}
+          settings={settings}
+          onSave={(groups) => saveAlbumEdits(albumToEdit.album, groups)}
+          onClose={() => setAlbumToEdit(null)}
+        />
+      )}
+
       {playlistCreateOpen && (
         <div className="modal-backdrop" onClick={() => setPlaylistCreateOpen(false)}>
           <form
@@ -3586,7 +3617,7 @@ function App() {
         >
           <button
             role="menuitem"
-            disabled={currentTrack !== null && isSameTrack(trackMenu.track, currentTrack)}
+            disabled={currentTrack !== null && isSameQueueTrack(trackMenu.track, currentTrack)}
             onClick={() => {
               setTrackMenu(null)
               playTrackNext(trackMenu.track)
@@ -3711,7 +3742,7 @@ interface SearchViewProps {
   albumTarget: AlbumSummary | null
   albumDetail: AlbumDetail | null
   favoriteTrackIds: ReadonlySet<string>
-  favoriteAlbums: SavedAlbum[]
+  savedAlbum?: SavedAlbum
   albumDownloadBusy: boolean
   searchedQuery: string
   heroExpanded: boolean
@@ -3727,9 +3758,11 @@ interface SearchViewProps {
   onOpenAlbum: (album: AlbumSummary) => void
   onOpenTrackAlbum: (track: MusicTrack) => void
   onToggleAlbumFavorite: (detail: AlbumDetail) => void
+  onEditAlbum: (album: SavedAlbum) => void
   onDownloadAlbum: (detail: AlbumDetail) => void
   onCloseAlbum: () => void
   onPlay: (track: MusicTrack, list: MusicTrack[]) => void
+  onPlayAlbum: (track: MusicTrack, list: MusicTrack[], inOrder?: boolean) => void
   onFavorite: (track: MusicTrack) => void
   onDownload: (track: MusicTrack) => void
   getDownloadState: (track: MusicTrack) => TrackDownloadState
@@ -3741,18 +3774,13 @@ function SearchView(props: SearchViewProps) {
   const isArtistMode = props.searchMode === 'artist'
   const shownAlbum = props.albumDetail?.album ?? props.albumTarget
   const showArtistPage = props.artist !== null && shownAlbum === null
-  const albumFavorited =
-    props.albumDetail !== null &&
-    props.favoriteAlbums.some(
-      (savedAlbum) =>
-        albumCollectionKey(savedAlbum.album) ===
-        albumCollectionKey(props.albumDetail!.album),
-    )
-  const albumHasPendingDownloads = props.canChooseDownloadDestination || detailTracks.some(
+  const albumFavorited = props.savedAlbum !== undefined
+  const trackGroups = props.savedAlbum?.trackGroups
+  const albumHasPendingDownloads = detailTracks.length > 0 && (props.canChooseDownloadDestination || detailTracks.some(
     (track) => props.getDownloadState(track).status !== 'done',
-  )
+  ))
   const resultDescription = props.albumDetail
-    ? `${props.albumDetail.album.singer} · ${detailTracks.length} 首`
+    ? `${props.albumDetail.album.singer} · ${trackGroups?.length ? `${trackGroups.length} 碟 · ` : ''}${detailTracks.length} 首`
     : shownAlbum?.singer ?? searchResultDescription()
 
   function searchResultDescription() {
@@ -3948,6 +3976,15 @@ function SearchView(props: SearchViewProps) {
                   />
                   {albumFavorited ? '已收藏' : '收藏'}
                 </button>
+                {props.savedAlbum && (
+                  <button
+                    className="secondary-button album-edit-button"
+                    onClick={() => props.onEditAlbum(props.savedAlbum!)}
+                  >
+                    <Pencil size={16} />
+                    编辑曲目
+                  </button>
+                )}
                 {albumHasPendingDownloads && (
                   <button
                     className="secondary-button album-download-button"
@@ -3967,7 +4004,7 @@ function SearchView(props: SearchViewProps) {
                   disabled={!detailTracks.length}
                   onClick={() =>
                     detailTracks[0] &&
-                    props.onPlay(detailTracks[0], detailTracks)
+                    props.onPlayAlbum(detailTracks[0], detailTracks, albumFavorited)
                   }
                 >
                   <Play size={16} fill="currentColor" />
@@ -3975,19 +4012,42 @@ function SearchView(props: SearchViewProps) {
                 </button>
               </div>
             </div>
-            {detailTracks.length ? (
-              <TrackTable
-                tracks={detailTracks}
-                favoriteTrackIds={props.favoriteTrackIds}
-                capabilities={props.capabilities}
-                playQuality={props.playQuality}
-                onPlay={(track) => props.onPlay(track, detailTracks)}
-                onFavorite={props.onFavorite}
-                onDownload={props.onDownload}
-                getDownloadState={props.getDownloadState}
-                onOpenAlbum={props.onOpenTrackAlbum}
-              />
-            ) : <p className="artist-message">暂无曲目</p>}
+            {getAlbumTrackGroups(detailTracks, trackGroups).map(({ name, tracks }, index) => {
+              const trackList = tracks.length ? (
+                <TrackTable
+                  key={index}
+                  tracks={tracks}
+                  favoriteTrackIds={props.favoriteTrackIds}
+                  capabilities={props.capabilities}
+                  playQuality={props.playQuality}
+                  onPlay={(track) => props.onPlayAlbum(track, detailTracks)}
+                  onFavorite={props.onFavorite}
+                  onDownload={props.onDownload}
+                  getDownloadState={props.getDownloadState}
+                  onOpenAlbum={props.onOpenTrackAlbum}
+                />
+              ) : <p className="artist-message" key={index}>暂无曲目</p>
+              if (name === null) return trackList
+              return (
+                <section className="album-disc" key={index}>
+                  <div className="album-disc-heading">
+                    <Disc3 size={18} />
+                    <h3>{name}</h3>
+                    <span>{tracks.length} 首</span>
+                    <button
+                      className="secondary-button"
+                      aria-label={`播放本碟：${name}`}
+                      disabled={!tracks.length}
+                      onClick={() => props.onPlayAlbum(tracks[0], tracks, true)}
+                    >
+                      <Play size={14} fill="currentColor" />
+                      播放本碟
+                    </button>
+                  </div>
+                  {trackList}
+                </section>
+              )
+            })}
           </>
         ) : isArtistMode ? (
           props.searchedQuery && <ArtistResults artists={props.artists} onOpen={props.onOpenArtist} />
@@ -5104,7 +5164,7 @@ function QueuePanel(props: QueuePanelProps) {
   const currentItemRef = useRef<HTMLButtonElement>(null)
   const currentTrack = props.currentTrack
   const currentIndex = currentTrack
-    ? props.queue.findIndex((track) => isSameTrack(track, currentTrack))
+    ? props.queue.findIndex((track) => isSameQueueTrack(track, currentTrack))
     : -1
 
   useEffect(() => {

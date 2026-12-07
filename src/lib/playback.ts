@@ -9,16 +9,38 @@ export const playbackTrackKey = (track: PlaybackTrack): string =>
 export const isSameTrack = (left: PlaybackTrack, right: PlaybackTrack): boolean =>
   left.source === right.source && left.id === right.id
 
+const distinctQueueTracks = new WeakSet<PlaybackTrack>()
+
+export function createAlbumQueue<Track extends PlaybackTrack>(tracks: Track[]): Track[] {
+  const seen = new Set<string>()
+  const repeated = new Set<string>()
+  for (const track of tracks) {
+    const key = playbackTrackKey(track)
+    if (seen.has(key)) repeated.add(key)
+    seen.add(key)
+  }
+  return tracks.map((track) => {
+    if (!repeated.has(playbackTrackKey(track))) return track
+    const entry = { ...track }
+    distinctQueueTracks.add(entry)
+    return entry
+  })
+}
+
+export const isSameQueueTrack = (left: PlaybackTrack, right: PlaybackTrack): boolean =>
+  left === right ||
+  (!distinctQueueTracks.has(left) && !distinctQueueTracks.has(right) && isSameTrack(left, right))
+
 export function insertTrackNext<Track extends PlaybackTrack>(
   queue: Track[],
   currentTrack: Track | null,
   track: Track,
 ): Track[] {
-  if (currentTrack && isSameTrack(track, currentTrack)) return queue
+  if (currentTrack && isSameQueueTrack(track, currentTrack)) return queue
 
-  const nextQueue = queue.filter((item) => !isSameTrack(item, track))
+  const nextQueue = queue.filter((item) => !isSameQueueTrack(item, track))
   const currentIndex = currentTrack
-    ? nextQueue.findIndex((item) => isSameTrack(item, currentTrack))
+    ? nextQueue.findIndex((item) => isSameQueueTrack(item, currentTrack))
     : -1
   nextQueue.splice(currentIndex + 1, 0, track)
   return nextQueue
@@ -30,9 +52,8 @@ export function getNextTrackAfterFailure<Track extends PlaybackTrack>(
   failedTrackKeys: ReadonlySet<string>,
   wrap: boolean,
 ): Track | null {
-  const currentKey = playbackTrackKey(currentTrack)
   const currentIndex = queue.findIndex(
-    (track) => playbackTrackKey(track) === currentKey,
+    (track) => isSameQueueTrack(track, currentTrack),
   )
   for (let offset = 1; offset <= queue.length; offset += 1) {
     const nextIndex = currentIndex + offset

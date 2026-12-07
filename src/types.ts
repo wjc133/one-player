@@ -108,6 +108,7 @@ export interface SavedAlbum {
   tracks: MusicTrack[]
   savedAt: number
   coverDataUrl?: string
+  trackGroups?: { name: string; trackCount: number }[]
 }
 
 export interface LyricPayload {

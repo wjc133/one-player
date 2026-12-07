@@ -1,12 +1,26 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
+  createAlbumQueue,
   getActiveLyricIndex,
   getNextTrackAfterFailure,
   insertTrackNext,
+  isSameQueueTrack,
   playbackTrackKey,
   seekAudio,
 } from '../src/lib/playback.ts'
+
+test('album queues advance through repeated tracks without changing their playback identity', () => {
+  const repeated = { source: 'wy', id: 'repeated' }
+  const divider = { source: 'tx', id: 'divider' }
+  const last = { source: 'kw', id: 'last' }
+  const queue = createAlbumQueue([repeated, divider, repeated, last])
+  assert.deepEqual(queue, [repeated, divider, repeated, last])
+  assert.equal(isSameQueueTrack(queue[0], queue[2]), false)
+  assert.equal(playbackTrackKey(queue[0]), playbackTrackKey(queue[2]))
+  assert.equal(getNextTrackAfterFailure(queue, queue[2], new Set([playbackTrackKey(repeated)]), false), last)
+  assert.deepEqual(insertTrackNext(queue, queue[0], queue[2]), [queue[0], queue[2], divider, last])
+})
 
 test('play next removes previous copies on both sides of the current track', () => {
   const [current, target, other] = ['current', 'target', 'other'].map(id => ({ source: 'wy', id }))
