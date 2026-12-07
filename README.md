@@ -6,7 +6,7 @@
 
 **搜索、聆听、收藏，把喜欢的音乐留在身边。**
 
-基于 Tauri 2、Rust、React 和 TypeScript 的桌面音乐播放器，支持 LX 自定义源、本地音乐库与 WALKMAN 音乐管理。
+基于 Tauri 2、Rust、React 和 TypeScript 的桌面音乐播放器，支持 LX 自定义源、群晖 Audio Station、本地音乐库与 WALKMAN 音乐管理。
 
 [![Release](https://img.shields.io/github/v/release/wjc133/one-player?display_name=tag)](https://github.com/wjc133/one-player/releases)
 [![Build](https://github.com/wjc133/one-player/actions/workflows/release.yml/badge.svg)](https://github.com/wjc133/one-player/actions/workflows/release.yml)
@@ -71,12 +71,20 @@ Windows 安装包暂未配置 Authenticode 签名，SmartScreen 可能显示安�
 
 ## 快速上手
 
-1. 打开 **设置 → 音源**，导入你信任的 LX 兼容脚本；若本机已安装 LX，也可选择并导入其中的自定义源。
-2. 选择音乐平台，搜索歌曲或专辑，即可播放、加入收藏或下载。可用音质取决于源脚本声明的能力及实际返回结果。
+1. 打开 **设置 → 音源**，导入信任的 LX 兼容脚本，或添加群晖 NAS。也可以从本机 LX Music 导入已有脚本。
+2. 在右上角按类型切换已连接的搜索音源。LX Music 与群晖同时连接时，可以用「全部音源」搜索歌曲、专辑或歌手，并将不同来源的歌曲放进同一个播放队列。启用、停用和连接音源统一在 **设置 → 音源** 操作。
 3. 在「我的列表」中创建歌单、导入本地音乐文件，或点击「导入歌单」选择 LX Music 或网易云音乐并勾选歌单。LX Music 需先启动并打开「我的列表」；网易云歌单导入支持 macOS，需先登录并加载个人歌单。导入时可选择「合并到…」并搜索已有目标歌单；在歌单上右键或点击更多按钮可重命名、合并歌单。已下载音乐可以脱离在线音源播放。
 4. 使用 WALKMAN 时，以 USB 存储模式连接设备；设备挂载名称需以 `WALKMAN` 开头，并包含 `MUSIC` 目录。
 
 应用不附带自定义音源、账号或音乐内容。在线搜索结果与播放能力取决于第三方服务及自行导入的脚本。
+
+## 群晖 Audio Station
+
+在 NAS 上安装并运行 Audio Station，确认 DSM 账号有权访问音乐库。在 **设置 → 音源 → 添加 NAS** 输入 DSM 地址（例如 `https://nas.example.com:5001`）、用户名和密码。启用了二次验证的账号可输入身份验证器的六位 OTP。One Player 保存连接配置，密码和验证码仅用于当前登录，应用重启后需重新连接。
+
+可以连接多台 NAS。启用 LX Music 时才显示五个在线平台，只有群晖连接时，音乐搜索限定在群晖。播放时优先读取 Audio Station 歌词，缺失时用歌名、歌手和时长匹配已有平台的歌词。
+
+在「群晖音乐库」中可浏览歌曲和歌单、播放、下载、评分，以及新建、重命名或删除个人歌单，为其添加或移除曲目。写入操作由 DSM 账号权限控制。
 
 ## 自定义源兼容
 
@@ -92,7 +100,7 @@ Windows 安装包暂未配置 Authenticode 签名，SmartScreen 可能显示安�
 
 脚本在独立 Web Worker 中执行，宿主桥接协议所需的网络、加密和压缩能力，请求设有 20 秒超时。请仅导入信任的脚本；Worker 隔离不等同于完整的恶意代码沙箱。
 
-从 LX 导入时，支持当前 `user_api.json` 与旧版 `userApi.json`，可解压 `gz_` zlib 格式脚本；无需配置默认源，可勾选多个音源批量导入，单个无效脚本不影响其他音源。重复导入会复用已有源，同一时间启用一个自定义源。
+从 LX 导入时，支持当前 `user_api.json` 与旧版 `userApi.json`，可解压 `gz_` zlib 格式脚本。可勾选多个脚本批量导入，重复导入会复用已有脚本。LX Music 插件可选择一个脚本运行，并可与群晖插件同时连接。
 
 ## 本地开发
 

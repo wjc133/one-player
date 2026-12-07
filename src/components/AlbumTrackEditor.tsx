@@ -5,8 +5,8 @@ import {
 import { type DragEvent, useEffect, useId, useRef, useState } from 'react'
 import { getAlbumTrackGroups, type AlbumTrackGroup } from '../lib/albumTracks'
 import { playbackTrackKey } from '../lib/playback'
-import { providerNames, searchMusic } from '../lib/providers'
-import type { AppSettings, MusicTrack, OnlineSourceKey, SavedAlbum } from '../types'
+import { musicSourceName, searchProviderId, type MusicSource, type SearchProviderId } from '../lib/musicSources'
+import type { AppSettings, MusicTrack, SavedAlbum } from '../types'
 
 interface TrackEntry {
   id: string
@@ -28,9 +28,10 @@ const createEntry = (track: MusicTrack): TrackEntry => ({ id: crypto.randomUUID(
 const createGroup = (name: string | null, entries: TrackEntry[] = []): DraftGroup =>
   ({ id: crypto.randomUUID(), name, entries })
 
-export function AlbumTrackEditor({ album, settings, onClose, onSave }: {
+export function AlbumTrackEditor({ album, settings, sources, onClose, onSave }: {
   album: SavedAlbum
   settings: AppSettings
+  sources: MusicSource[]
   onClose: () => void
   onSave: (groups: AlbumTrackGroup[]) => void
 }) {
@@ -154,9 +155,10 @@ export function AlbumTrackEditor({ album, settings, onClose, onSave }: {
 
       {addingTracks ? (
         <AlbumTrackSearch
-          initialProvider={album.album.source}
+          initialProvider={searchProviderId(album.album)}
           groups={groups}
           settings={settings}
+          sources={sources}
           onAdd={(groupId, tracks) => {
             const entries = tracks.map(createEntry)
             setGroups((current) => current.map((group) =>
@@ -359,7 +361,7 @@ export function AlbumTrackEditor({ album, settings, onClose, onSave }: {
 }
 
 function TrackLabel({ track }: { track: MusicTrack }) {
-  const source = track.source === 'local' ? '本地' : providerNames[track.source]
+  const source = musicSourceName(track)
   return (
     <span className="album-editor-track-label">
       <strong title={track.name}>{track.name}</strong>
@@ -368,13 +370,15 @@ function TrackLabel({ track }: { track: MusicTrack }) {
   )
 }
 
-function AlbumTrackSearch({ initialProvider, groups, settings, onAdd }: {
-  initialProvider: OnlineSourceKey
+function AlbumTrackSearch({ initialProvider, groups, settings, sources, onAdd }: {
+  initialProvider?: SearchProviderId
   groups: DraftGroup[]
   settings: AppSettings
+  sources: MusicSource[]
   onAdd: (groupId: string, tracks: MusicTrack[]) => void
 }) {
-  const [provider, setProvider] = useState(initialProvider)
+  const [selectedProvider, setProvider] = useState(initialProvider)
+  const provider = sources.find(({ id }) => id === selectedProvider)?.id ?? sources[0]?.id
   const [query, setQuery] = useState('')
   const [result, setResult] = useState<{ query: string; page: number; allPage: number; tracks: MusicTrack[] } | null>(null)
   const [searching, setSearching] = useState(false)
@@ -389,14 +393,15 @@ function AlbumTrackSearch({ initialProvider, groups, settings, onAdd }: {
     input.current?.focus()
   }, [])
 
-  async function search(source: OnlineSourceKey, keyword: string, page: number) {
-    if (!keyword) return
+  async function search(source: SearchProviderId | undefined, keyword: string, page: number) {
+    const plugin = sources.find(({ id }) => id === source)
+    if (!keyword || !plugin) return
     const requestId = ++request.current
     setSearching(true)
     setError('')
     setResult(null)
     try {
-      const response = await searchMusic(source, keyword, page, settings)
+      const response = await plugin.searchTrack(keyword, page, settings)
       if (request.current !== requestId) return
       const tracks = [...new Map(response.list.map((track) => [playbackTrackKey(track), track])).values()]
       setResult({ query: keyword, page, allPage: response.allPage, tracks })
@@ -414,8 +419,8 @@ function AlbumTrackSearch({ initialProvider, groups, settings, onAdd }: {
         event.preventDefault()
         void search(provider, query.trim(), 1)
       }}>
-        <select className="album-editor-select" value={provider} aria-label="曲目搜索平台" onChange={(event) => {
-          const source = event.target.value as OnlineSourceKey
+        <select className="album-editor-select" value={provider ?? ''} disabled={!provider} aria-label="曲目搜索音源" onChange={(event) => {
+          const source = event.target.value as SearchProviderId
           setProvider(source)
           if (query.trim()) void search(source, query.trim(), 1)
           else {
@@ -425,11 +430,12 @@ function AlbumTrackSearch({ initialProvider, groups, settings, onAdd }: {
             setResult(null)
           }
         }}>
-          {Object.entries(providerNames).map(([source, name]) => <option key={source} value={source}>{name}</option>)}
+          {!provider && <option value="">未连接音源</option>}
+          {sources.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
         </select>
         <input ref={input} className="setting-input" aria-label="歌曲或歌手" placeholder="输入歌曲或歌手"
           value={query} onChange={(event) => setQuery(event.target.value)} />
-        <button className="secondary-button" type="submit" disabled={!query.trim() || searching}>
+        <button className="secondary-button" type="submit" disabled={!provider || !query.trim() || searching}>
           <Search size={16} /> 搜索
         </button>
       </form>

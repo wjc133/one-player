@@ -1,6 +1,6 @@
 import type { ImportedPlaylist, MusicTrack, PlaylistImportSource, PlayList } from '../types'
 
-const trackKey = (track: MusicTrack) => `${track.source}:${track.songmid}`
+const trackKey = (track: MusicTrack) => `${track.source}:${track.source === 'synology' ? track.id : track.songmid}`
 
 export function mergeImportedPlaylists(
   existing: PlayList[],

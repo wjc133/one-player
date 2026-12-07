@@ -1,10 +1,11 @@
 import { getCachedCover } from './tauri'
+import { synologyMediaUrl } from './synology'
 
 const resolved = new Map<string, string>()
 const pending = new Map<string, Promise<string>>()
 
 export function isRemoteCover(url: string) {
-  return /^https?:\/\//i.test(url)
+  return /^https?:\/\//i.test(url) || url.startsWith('nas-cover:')
 }
 
 export function peekCover(url?: string | null) {
@@ -16,7 +17,11 @@ export function forgetCover(url: string) {
   resolved.delete(url)
 }
 
-export function resolveCoverUrl(url: string, proxy = ''): Promise<string> {
+export async function resolveCoverUrl(url: string, proxy = ''): Promise<string> {
+  if (url.startsWith('nas-cover:')) {
+    const [id, songId] = JSON.parse(url.slice('nas-cover:'.length)) as [string, string]
+    return synologyMediaUrl(id, songId, 'cover')
+  }
   const existing = peekCover(url)
   if (existing) return Promise.resolve(existing)
   const key = JSON.stringify([url, proxy])

@@ -2,6 +2,7 @@ import type { MusicTrack, PlayList } from '../types'
 
 export const playlistTrackKey = (track: MusicTrack): string => {
   if (track.source === 'local' && track.filePath) return `local:${track.filePath}`
+  if (track.source === 'synology') return `synology:${track.id}`
   return `${track.source}:${track.songmid ?? track.id}`
 }
 

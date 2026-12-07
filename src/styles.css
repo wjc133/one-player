@@ -349,6 +349,20 @@ button:disabled {
   color: var(--accent-strong);
 }
 
+.select-group:not(:first-child) {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
+}
+
+.select-group-label {
+  display: block;
+  padding: 4px 8px 2px;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+}
+
 .select-player {
   --select-text: #f5f7f8;
   --select-muted: rgba(255, 255, 255, 0.6);
@@ -710,19 +724,6 @@ button:disabled {
   background: transparent;
 }
 
-.source-switcher .select-trigger:disabled {
-  color: var(--muted);
-  cursor: default;
-}
-
-.source-switcher.loading .select-trigger {
-  color: #fbbf24;
-}
-
-.source-switcher.error .select-trigger {
-  color: var(--danger);
-}
-
 .content-scroll {
   min-height: 0;
   overflow: auto;
@@ -900,7 +901,10 @@ button:disabled {
 
 .search-options {
   display: flex;
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  min-width: 0;
   align-items: center;
   gap: 12px;
 }
@@ -912,6 +916,25 @@ button:disabled {
   gap: 14px;
   overflow-x: auto;
   scrollbar-width: none;
+}
+
+.search-controls .search-box {
+  min-width: 220px;
+}
+
+@media (max-width: 1180px) {
+  .search-controls {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .search-options {
+    justify-content: space-between;
+  }
+
+  .search-options .provider-tabs {
+    justify-content: flex-start;
+  }
 }
 
 .search-controls::-webkit-scrollbar {
@@ -946,6 +969,8 @@ button:disabled {
 
 .provider-tabs {
   display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   gap: 7px;
 }
 
@@ -2670,6 +2695,94 @@ div.update-notes :is(h4, h5, h6) {
   padding: 16px;
   gap: 9px;
   border-bottom: 1px solid var(--border);
+}
+
+.nas-settings-card {
+  margin-top: 16px;
+}
+
+.nas-add-button {
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+.nas-login {
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
+}
+
+.nas-login h2 {
+  margin-bottom: 20px;
+}
+
+.nas-login-field {
+  display: grid;
+  gap: 7px;
+  margin-bottom: 12px;
+  font-size: 13px;
+}
+
+.nas-login-field .setting-input {
+  width: 100%;
+}
+
+.nas-login-check {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin: 15px 0 9px;
+  font-size: 13px;
+}
+
+.nas-library-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 9px;
+  margin-bottom: 23px;
+}
+
+.nas-track-list {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.nas-track-list li {
+  display: grid;
+  grid-template-columns: 34px 42px minmax(0, 1fr) auto 34px 34px;
+  align-items: center;
+  gap: 12px;
+  min-height: 63px;
+  padding: 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.nas-track-list.editable li {
+  grid-template-columns: 34px 42px minmax(0, 1fr) auto repeat(3, 34px);
+}
+
+.nas-track-cover {
+  width: 42px;
+  height: 42px;
+  border-radius: 8px;
+  background: var(--panel-soft);
+}
+
+.nas-track-title {
+  display: grid;
+  gap: 4px;
+}
+
+.nas-track-title > * {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.nas-track-title small {
+  color: var(--muted);
 }
 
 .secondary-button {

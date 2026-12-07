@@ -19,11 +19,12 @@ import type {
   DownloadedAudio,
   DownloadMetadata,
   MusicTrack,
-  OnlineSourceKey,
   WalkmanDevice,
   WalkmanTrack,
 } from '../types'
-import { getBuiltinArtwork, providerNames, searchMusic } from '../lib/providers'
+import { getBuiltinArtwork } from '../lib/providers'
+import { musicSourceName, searchProviderId, type MusicSource, type SearchSelection } from '../lib/musicSources'
+import { synologyMediaUrl } from '../lib/synology'
 import { CachedCover } from './CachedCover'
 import { Select } from './Select'
 import {
@@ -46,16 +47,12 @@ import {
   WalkmanArtwork,
 } from './WalkmanArtwork'
 
-const tagProviderOptions = [
-  { value: 'all' as const, label: '所有平台' },
-  ...(Object.keys(providerNames) as OnlineSourceKey[]).map((value) => ({ value, label: providerNames[value] })),
-]
-
 interface Props {
   devices: WalkmanDevice[]
   deviceError: string
   downloads: DownloadedAudio[]
   settings: AppSettings
+  sources: MusicSource[]
   onBack: () => void
   onRefreshDevices: () => Promise<void>
   onDownloadsChanged: () => void
@@ -697,6 +694,7 @@ export function WalkmanPage(props: Props) {
           tracks={editing}
           device={device}
           settings={props.settings}
+          sources={props.sources}
           onClose={() => {
             setEditing([])
             void refresh()
@@ -727,19 +725,22 @@ function TagEditor({
   tracks,
   device,
   settings,
+  sources,
   onClose,
   onUpdated,
 }: {
   tracks: WalkmanTrack[]
   device: WalkmanDevice
   settings: AppSettings
+  sources: MusicSource[]
   onClose: () => void
   onUpdated: (originalPath: string, updated: WalkmanTrack) => void
 }) {
   const [index, setIndex] = useState(0)
   const file = tracks[index]
   const [query, setQuery] = useState('')
-  const [provider, setProvider] = useState<'all' | OnlineSourceKey>('all')
+  const [selectedProvider, setProvider] = useState<SearchSelection>('all')
+  const provider = sources.some(({ id }) => id === selectedProvider) ? selectedProvider : 'all'
   const [results, setResults] = useState<MusicTrack[]>([])
   const [candidateIndex, setCandidateIndex] = useState<number | null>(null)
   const [metadata, setMetadata] = useState<DownloadMetadata>({
@@ -768,22 +769,24 @@ function TagEditor({
     setSearchWarning('')
     setResults([])
     setCandidateIndex(null)
-    const sources =
-      provider === 'all'
-        ? (Object.keys(providerNames) as OnlineSourceKey[])
-        : [provider]
+    const targets = sources.filter(({ id }) => provider === 'all' || id === provider)
+    if (!targets.length) {
+      setSearching(false)
+      setError('请连接音乐源，或手动填写标签。')
+      return
+    }
     try {
       const responses = await Promise.allSettled(
-        sources.map((source) => searchMusic(source, value, 1, settings)),
+        targets.map((source) => source.searchTrack(value, 1, settings)),
       )
       if (request !== requestId.current) return
       const songs = responses.flatMap((response) =>
         response.status === 'fulfilled' ? response.value.list.slice(0, 12) : [],
       )
       setResults(songs)
-      const failed = sources
+      const failed = targets
         .filter((_, i) => responses[i].status === 'rejected')
-        .map((source) => providerNames[source])
+        .map((source) => source.name)
       if (failed.length)
         setSearchWarning(`${failed.join('、')}搜索失败，可切换平台重试。`)
       if (!songs.length)
@@ -851,7 +854,9 @@ function TagEditor({
     setCoverLoading(true)
     setCoverError('')
     try {
-      const cover = await getBuiltinArtwork(track, settings)
+      const cover = track.synology
+        ? await synologyMediaUrl(track.synology.connectionId, String(track.songmid), 'cover')
+        : await getBuiltinArtwork(track, settings)
       if (request !== coverRequestId.current) return
       setMetadata((old) => ({ ...old, coverUrl: cover || undefined }))
       if (!cover)
@@ -889,7 +894,7 @@ function TagEditor({
           album: metadata.album.trim(),
           coverUrl: metadata.coverUrl || undefined,
         },
-        settings.proxy || undefined,
+        metadata.coverUrl?.startsWith('http://127.0.0.1:') ? undefined : settings.proxy || undefined,
       )
       onUpdated(file.path, updated)
       next()
@@ -939,15 +944,18 @@ function TagEditor({
             disabled={saving}
           />
           <Select
-            label="选择标签搜索平台"
+            label="选择标签搜索音源"
             value={provider}
-            options={tagProviderOptions}
+            options={[
+              { value: 'all', label: sources.length ? '全部音源' : '未连接音源' },
+              ...sources.map(({ id, name }) => ({ value: id, label: name })),
+            ]}
             onChange={setProvider}
-            disabled={saving}
+            disabled={saving || !sources.length}
           />
           <button
             className="secondary-button"
-            disabled={searching || saving || !query.trim()}
+            disabled={searching || saving || !query.trim() || !sources.length}
           >
             {searching ? (
               <LoaderCircle className="spin" size={16} />
@@ -989,7 +997,7 @@ function TagEditor({
                   </small>
                 </span>
                 <small>
-                  {providerNames[track.source as OnlineSourceKey]} ·{' '}
+                  {sources.find(({ id }) => id === searchProviderId(track))?.name ?? musicSourceName(track)} ·{' '}
                   {track.interval || '—'}
                 </small>
                 {candidateIndex === resultIndex && <Check size={18} />}

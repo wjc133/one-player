@@ -327,7 +327,11 @@ pub async fn download_file(
                     .artist
                     .trim()
                     .eq_ignore_ascii_case(payload.metadata.artist.trim());
-            if track_key_matches || metadata_matches {
+            if track_key_matches
+                || (metadata_matches
+                    && (payload.metadata.import_source.as_deref() != Some("synology")
+                        || existing.track_key.is_none()))
+            {
                 emit_download_progress(
                     &app,
                     &task_id,
@@ -410,6 +414,7 @@ pub async fn download_file(
     .await
     {
         Ok(cover) => cover,
+        Err(_) if payload.metadata.import_source.as_deref() == Some("synology") => None,
         Err(error) => {
             let _ = tokio::fs::remove_file(&temporary_target).await;
             return Err(error);

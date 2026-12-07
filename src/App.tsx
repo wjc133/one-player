@@ -26,7 +26,6 @@ import {
   Plus,
   Repeat,
   Repeat1,
-  RefreshCw,
   ScanLine,
   Search,
   Settings,
@@ -35,7 +34,6 @@ import {
   SkipForward,
   Subtitles,
   Trash2,
-  Upload,
   Volume2,
   Usb,
   HardDrive,
@@ -65,46 +63,45 @@ import type {
   AlbumSummary,
   AppSettings,
   ArtistSummary,
-  CustomSourceInfo,
   DownloadedAudio,
   DownloadProgress,
   DownloadTask,
   LegacyDownloadItem,
   ImportedPlaylist,
   LocalMusicMetadata,
-  LxMusicSourceStatus,
   PlaylistImportSource,
   LyricPayload,
   LyricStudyProvider,
   LyricStudySettings,
   MusicTrack,
-  OnlineSourceKey,
   PlayList,
   Quality,
   RangeLoopRate,
   RangeLoopUnit,
   SavedAlbum,
   SourceCapabilities,
-  SourceStatus,
   WalkmanDevice,
 } from './types'
 import {
-  getAlbumDetail,
   getBuiltinArtwork,
   getBuiltinLyrics,
   providerNames,
-  searchAlbums,
-  searchArtists,
-  searchMusic,
 } from './lib/providers'
+import {
+  canSearchAllSources, createLxSources, musicSourceName, resolveLxAudio, searchConnectedSources, searchProviderId, selectSearchProvider,
+  type MusicSource, type SearchMode, type SearchSelection, type SourceAudio,
+} from './lib/musicSources'
+import { useSynologySources } from './lib/useSynologySources'
+import { SynologySettings } from './components/SynologySettings'
+import { SynologyLibrary } from './components/SynologyLibrary'
+import { synologyMediaUrl } from './lib/synology'
 import { AlbumGrid } from './components/AlbumGrid'
 import { AlbumTrackEditor } from './components/AlbumTrackEditor'
 import { ArtistPage, ArtistResults } from './components/ArtistSearch'
-import { SourceRuntime } from './lib/sourceRuntime'
-import { updateSourceFromUrl } from './lib/sourceUpdater'
+import { useLxSources } from './lib/useLxSources'
+import { LxSourceSettings, LxSourceDialogs } from './components/LxSourceSettings'
 import { WalkmanPage } from './components/WalkmanPage'
 import { AppUpdateConfirmation, AppUpdatePanel } from './components/AppUpdatePanel'
-import { UpdateNotes } from './components/UpdateNotes'
 import { useAppUpdater } from './lib/useAppUpdater'
 import { useDesktopIntegration } from './lib/useDesktopIntegration'
 import {
@@ -155,14 +152,12 @@ import {
   PlaylistMergeDialog,
   PlaylistRenameDialog,
 } from './components/PlaylistDialogs'
-import { LxSourceImportModal } from './components/LxSourceImportModal'
 import { CachedCover, CoverCacheProvider, useCoverUrl } from './components/CachedCover'
 import { resolveCoverUrl } from './lib/coverCache'
 import { getStorageWarning, localStore, subscribeStorageWarning } from './lib/storage'
 import {
   deleteDownload,
   discardCachedSong,
-  detectLxMusicSource,
   detectWalkman,
   transferWalkmanFile,
   downloadFile,
@@ -170,27 +165,15 @@ import {
   getLocalMusicFileUrl,
   inspectLocalMusicFiles,
   claimDownloadFile,
-  getCustomSourceScript,
-  importCustomSourceFile,
-  importCustomSourceScript,
-  inspectCustomSourceUpdate,
-  importLxMusicSources,
-  openExternalUrl,
   listDownloads,
-  listCustomSources,
   lookupCachedSong,
-  removeCustomSource,
-  requestHttp,
-  setCustomSourceUpdateAlert,
-  updateCustomSourceScript,
   loadStoredPlaylists,
   saveStoredPlaylists,
   setSongCacheLimit,
   storeCachedSong,
 } from './lib/tauri'
 
-type View = 'search' | 'library' | 'downloads' | 'walkman' | 'settings'
-type SearchMode = 'track' | 'album' | 'artist'
+type View = 'search' | 'library' | 'downloads' | 'walkman' | 'settings' | 'nas'
 type SettingsTab = 'general' | 'lyrics' | 'sources' | 'updates'
 
 const PLAYER_PAGE_TRANSITION_MS = 520
@@ -509,6 +492,7 @@ const pickQuality = (
   capabilities: SourceCapabilities,
   preferred: Quality,
 ) => {
+  if (track.source === 'synology') return track.types[0]?.type ?? preferred
   const supported = capabilities[track.source]?.qualitys ?? []
   const available = track.types.map((quality) => quality.type)
   const candidates = supported.filter(
@@ -527,7 +511,7 @@ const hasPlaybackQuality = (
   track: MusicTrack,
   capabilities: SourceCapabilities,
 ) =>
-  (capabilities[track.source]?.qualitys ?? []).some(
+  track.source === 'synology' || (capabilities[track.source]?.qualitys ?? []).some(
     (quality) =>
       !track.types.length ||
       track.types.some((available) => available.type === quality),
@@ -544,6 +528,7 @@ const trackAlbumSummary = (track: MusicTrack): AlbumSummary | null => {
     source: track.source,
     img: track.img ?? null,
     albumMid: track.albumMid,
+    synology: track.synology && { connectionId: track.synology.connectionId, albumArtist: track.synology.albumArtist ?? '' },
   }
 }
 
@@ -555,18 +540,20 @@ function App() {
   const appUpdate = useAppUpdater(settings)
   const [appUpdateConfirmationOpen, setAppUpdateConfirmationOpen] = useState(false)
   const settingsRef = useRef(settings)
-  const [sources, setSources] = useState<CustomSourceInfo[]>([])
-  const [activeSourceId, setActiveSourceId] = useState(
-    () => localStore.getItem('one-player:active-source') ?? '',
-  )
-  const [sourceStatus, setSourceStatus] = useState<SourceStatus>({
-    state: 'idle',
-    capabilities: {},
-  })
-  const runtimeRef = useRef<SourceRuntime | null>(null)
-  const sourceActivationRef = useRef(0)
+  const lx = useLxSources(() => settingsRef.current.proxy, showToast, view === 'settings' && settingsTab === 'sources')
+  const { activeSourceId, sourceStatus, runtimeRef } = lx
+  const synology = useSynologySources()
+  const musicSources = useMemo(() => [
+    ...(sourceStatus.state === 'ready' ? createLxSources(runtimeRef.current, sourceStatus.capabilities) : []),
+    ...synology.connected,
+  ], [sourceStatus, synology.connected])
+  const musicSourcesKey = JSON.stringify(musicSources.map(({ id }) => id).sort())
+  const musicSourcesKeyRef = useRef(musicSourcesKey)
 
-  const [provider, setProvider] = useState<OnlineSourceKey>('kw')
+  const [provider, setProvider] = useState<SearchSelection>('all')
+  const selectedProvider = selectSearchProvider(musicSources, provider)
+  const showAllSources = canSearchAllSources(musicSources)
+  const sourcePagesRef = useRef<Record<string, number>>({})
   const [searchMode, setSearchMode] = useState<SearchMode>('track')
   const [query, setQuery] = useState('')
   const [searchedQuery, setSearchedQuery] = useState('')
@@ -580,6 +567,7 @@ function App() {
   const [albumDetail, setAlbumDetail] = useState<AlbumDetail | null>(null)
   const [searching, setSearching] = useState(false)
   const [searchError, setSearchError] = useState('')
+  const [searchWarning, setSearchWarning] = useState('')
   const searchRequestRef = useRef(0)
   const [searchHeroExpanded, setSearchHeroExpanded] = useState(true)
   const contentScrollRef = useRef<HTMLDivElement>(null)
@@ -831,21 +819,6 @@ function App() {
   }, [])
 
   const [toast, setToast] = useState('')
-  const [onlineSourceUrl, setOnlineSourceUrl] = useState('')
-  const [sourceBusy, setSourceBusy] = useState(false)
-  const [lxSourceStatus, setLxSourceStatus] =
-    useState<LxMusicSourceStatus | null>(null)
-  const [lxSourceChecking, setLxSourceChecking] = useState(false)
-  const [lxSourcePickerOpen, setLxSourcePickerOpen] = useState(false)
-  const [updateAlert, setUpdateAlert] = useState<{
-    sourceId: string
-    source: string
-    log: string
-    updateUrl?: string
-  } | null>(null)
-  const [sourceUpdateBusy, setSourceUpdateBusy] = useState(false)
-  const [sourceUpdateError, setSourceUpdateError] = useState('')
-  const sourceUpdateBusyRef = useRef(false)
 
   const lyricLines = useMemo(() => parseLrc(lyrics), [lyrics])
   const activeLyricIndex = useMemo(
@@ -962,7 +935,8 @@ function App() {
     }
   }, [audioSource, hasOneLoopPoint, loopRanges, lyricLines])
 
-  const activeSource = sources.find((source) => source.id === activeSourceId)
+  const hasConnectedSource = musicSources.length > 0
+  const connectedSourceCount = synology.connected.length + Number(sourceStatus.state === 'ready')
   const showingFavoriteAlbums = activePlaylistId === ALBUM_COLLECTION_ID
   const activePlaylist = showingFavoriteAlbums
     ? null
@@ -974,7 +948,7 @@ function App() {
   )
   const currentTrackFavorited = currentTrack !== null && favoriteTrackIds.has(playbackTrackKey(currentTrack))
 
-  const showToast = (message: string) => {
+  function showToast(message: string) {
     setToast(message)
     window.setTimeout(() => setToast(''), 2_800)
   }
@@ -1241,151 +1215,26 @@ function App() {
     }
   }, [audioSource])
 
-  useEffect(() => {
-    let cancelled = false
-    void listCustomSources()
-      .then(async (list) => {
-        if (cancelled) return
-        setSources(list)
-        const saved = localStore.getItem('one-player:active-source') ?? ''
-        const selected = list.some((source) => source.id === saved)
-          ? saved
-          : list[0]?.id ?? ''
-        await activateSource(selected, list)
-      })
-      .catch((error) => {
-        if (!cancelled) showToast(`读取自定义源失败：${String(error)}`)
-      })
-    return () => {
-      cancelled = true
-      sourceActivationRef.current += 1
-      runtimeRef.current?.dispose()
-      runtimeRef.current = null
-    }
-    // The runtime lifecycle is intentionally initialized only once.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
-
-  useEffect(() => {
-    if (view !== 'settings' || settingsTab !== 'sources') return
-    let cancelled = false
-    setLxSourceChecking(true)
-    void detectLxMusicSource()
-      .then((status) => {
-        if (!cancelled) setLxSourceStatus(status)
-      })
-      .catch((error) => {
-        if (!cancelled) {
-          setLxSourceStatus({
-            installed: false,
-            canImport: false,
-            sources: [],
-            message: `检测 LX Music 失败：${String(error)}`,
-          })
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setLxSourceChecking(false)
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [view, settingsTab])
-
-  async function activateSource(
-    id: string,
-    knownSources: CustomSourceInfo[] = sources,
-    notify = false,
-  ) {
-    const activationId = sourceActivationRef.current + 1
-    sourceActivationRef.current = activationId
-    runtimeRef.current?.dispose()
-    runtimeRef.current = null
-    setActiveSourceId(id)
-    localStore.setItem('one-player:active-source', id)
-    if (!id) {
-      setSourceStatus({ state: 'idle', capabilities: {} })
-      return
-    }
-    const source = knownSources.find((item) => item.id === id)
-    if (!source) {
-      setSourceStatus({
-        state: 'error',
-        message: '自定义源不存在',
-        capabilities: {},
-      })
-      return
-    }
-    setSourceStatus({ state: 'loading', capabilities: {} })
-    let runtime: SourceRuntime | null = null
-    try {
-      const script = await getCustomSourceScript(id)
-      if (activationId !== sourceActivationRef.current) return
-      runtime = new SourceRuntime({
-        getProxy: () => settingsRef.current.proxy,
-        onUpdateAlert: (alert) => {
-          if (activationId !== sourceActivationRef.current) return
-          if (!source.allowShowUpdateAlert || sourceUpdateBusyRef.current) return
-          setSourceUpdateError('')
-          setUpdateAlert({ sourceId: source.id, source: source.name, ...alert })
-        },
-        onOpenDevTools: () => {
-          if (activationId !== sourceActivationRef.current) return
-          showToast('脚本请求打开调试工具，请在开发模式中检查控制台')
-        },
-      })
-      runtimeRef.current = runtime
-      const capabilities = await runtime.initialize(source, script)
-      if (
-        activationId !== sourceActivationRef.current ||
-        runtimeRef.current !== runtime
-      ) {
-        runtime.dispose()
-        return
-      }
-      setSourceStatus({ state: 'ready', capabilities })
-      if (notify) showToast(`已切换到「${source.name}」`)
-      selectSupportedProvider(capabilities)
-    } catch (error) {
-      if (activationId !== sourceActivationRef.current) return
-      runtime?.dispose()
-      if (runtimeRef.current === runtime) runtimeRef.current = null
-      setSourceStatus({
-        state: 'error',
-        message: error instanceof Error ? error.message : String(error),
-        capabilities: {},
-      })
-    }
-  }
-
-  function selectSupportedProvider(capabilities: SourceCapabilities) {
-    const supportedProviders = Object.keys(capabilities).filter(
-      (sourceKey): sourceKey is OnlineSourceKey =>
-        sourceKey !== 'local' && sourceKey in providerNames,
-    )
-    if (!capabilities[provider]?.actions.includes('musicUrl')) {
-      const first = supportedProviders.find(
-        (sourceKey) => capabilities[sourceKey]?.actions.includes('musicUrl'),
-      )
-      if (first) setProvider(first)
-    }
-  }
-
   async function handleSearch(
     event?: FormEvent,
     targetPage = 1,
     targetQuery = query,
-    targets: { provider?: OnlineSourceKey; searchMode?: SearchMode } = {},
+    targets: { provider?: SearchSelection; searchMode?: SearchMode } = {},
   ) {
     event?.preventDefault()
     const keyword = targetQuery.trim()
     if (!keyword) return
     const requestId = ++searchRequestRef.current
-    const nextProvider = targets.provider ?? provider
+    const nextProvider = targets.provider ?? selectedProvider
+    if (!nextProvider) {
+      setSearching(false)
+      return
+    }
     const nextSearchMode = targets.searchMode ?? searchMode
     setSearchHeroExpanded(false)
     setSearching(true)
     setSearchError('')
+    setSearchWarning('')
     setSearchedQuery(keyword)
     setPage(targetPage)
     setArtist(null)
@@ -1393,22 +1242,19 @@ function App() {
     setAlbumDetail(null)
     scrollSearchTo()
     try {
-      if (nextSearchMode === 'artist') {
-        const result = await searchArtists(nextProvider, keyword, targetPage, settingsRef.current)
+      const search = <Item,>(request: (source: MusicSource) => Promise<{ list: Item[]; allPage: number }>) =>
+        searchConnectedSources(musicSources, nextProvider, targetPage, sourcePagesRef.current, request)
+      const apply = <Item,>(result: Awaited<ReturnType<typeof search<Item>>>, setList: (items: Item[]) => void) => {
         if (requestId !== searchRequestRef.current) return
-        setArtistResults(result.list)
+        setList(result.list)
+        sourcePagesRef.current = result.pages
         setAllPage(result.allPage)
-      } else if (nextSearchMode === 'album') {
-        const result = await searchAlbums(nextProvider, keyword, targetPage, settingsRef.current)
-        if (requestId !== searchRequestRef.current) return
-        setAlbumResults(result.list)
-        setAllPage(result.allPage)
-      } else {
-        const result = await searchMusic(nextProvider, keyword, targetPage, settingsRef.current)
-        if (requestId !== searchRequestRef.current) return
-        setSearchResults(result.list)
-        setAllPage(result.allPage)
+        setSearchWarning(result.warning)
       }
+      const currentSettings = settingsRef.current
+      if (nextSearchMode === 'artist') apply(await search((source) => source.searchArtist(keyword, targetPage, currentSettings)), setArtistResults)
+      else if (nextSearchMode === 'album') apply(await search((source) => source.searchAlbum(keyword, targetPage, currentSettings)), setAlbumResults)
+      else apply(await search((source) => source.searchTrack(keyword, targetPage, currentSettings)), setSearchResults)
     } catch (error) {
       if (requestId !== searchRequestRef.current) return
       setAllPage(1)
@@ -1416,6 +1262,34 @@ function App() {
     } finally {
       if (requestId === searchRequestRef.current) setSearching(false)
     }
+  }
+
+  useEffect(() => {
+    if (musicSourcesKeyRef.current === musicSourcesKey) return
+    const previous = new Set<string>(JSON.parse(musicSourcesKeyRef.current))
+    musicSourcesKeyRef.current = musicSourcesKey
+    const newSource = musicSources.some(({ id }) => !previous.has(id))
+    const selection = showAllSources && newSource ? 'all' : selectedProvider
+    if (selection) setProvider(selection)
+    if (searchedQuery && selection && !albumTarget && !artist) {
+      void handleSearch(undefined, 1, searchedQuery, { provider: selection })
+    } else if (!albumTarget && !artist) {
+      resetSearchResultState()
+    }
+  }, [musicSourcesKey])
+
+  function sourceFor(item: MusicTrack | AlbumSummary | ArtistSummary) {
+    return musicSources.find(({ id }) => id === searchProviderId(item))
+  }
+
+  function sourceName(item: MusicTrack | AlbumSummary | ArtistSummary) {
+    return sourceFor(item)?.name ?? musicSourceName(item)
+  }
+
+  function requireSource(item: MusicTrack | AlbumSummary | ArtistSummary) {
+    const source = sourceFor(item)
+    if (!source) throw new Error(item.source === 'synology' ? '请在音源设置中连接对应的群晖 NAS' : '请先在设置中启用 LX Music 音源')
+    return source
   }
 
   function scrollSearchTo(top = 0) {
@@ -1481,7 +1355,7 @@ function App() {
     setSearchError('')
     if (editedDetail) return
     try {
-      const detail = await getAlbumDetail(album, settingsRef.current)
+      const detail = await requireSource(album).album(album, settingsRef.current)
       if (requestId !== searchRequestRef.current) return
       applyProviderAlbumDetail(detail)
     } catch (error) {
@@ -1504,7 +1378,7 @@ function App() {
     searchRequestRef.current += 1
     const hasSavedTrackList = savedAlbum.tracks.length > 0 || savedAlbum.trackGroups !== undefined
     setView('search')
-    setProvider(savedAlbum.album.source)
+    setProvider(searchProviderId(savedAlbum.album) ?? 'all')
     setSearchMode('album')
     setQuery(savedAlbum.album.name)
     setSearchedQuery(savedAlbum.album.name)
@@ -1540,7 +1414,7 @@ function App() {
 
     const requestId = ++searchRequestRef.current
     setView('search')
-    setProvider(track.source)
+    setProvider(searchProviderId(track) ?? 'all')
     setSearchMode('album')
     setQuery(track.albumName)
     setSearchedQuery(track.albumName)
@@ -1561,8 +1435,7 @@ function App() {
     try {
       let album = trackAlbum
       if (!album) {
-        const result = await searchAlbums(
-          track.source,
+        const result = await requireSource(track).searchAlbum(
           track.albumName,
           1,
           settingsRef.current,
@@ -1593,7 +1466,7 @@ function App() {
         setAlbumDetail(editedDetail)
         return
       }
-      const detail = await getAlbumDetail(album, settingsRef.current)
+      const detail = await requireSource(album).album(album, settingsRef.current)
       if (requestId !== searchRequestRef.current) return
       applyProviderAlbumDetail(detail)
     } catch (error) {
@@ -1618,13 +1491,15 @@ function App() {
     setAlbumTarget(null)
     setAlbumDetail(null)
     setSearchError('')
+    setSearchWarning('')
+    sourcePagesRef.current = {}
     setSearchHeroExpanded(true)
     requestAnimationFrame(() => {
       contentScrollRef.current?.scrollTo({ top: 0 })
     })
   }
 
-  function changeProvider(value: OnlineSourceKey) {
+  function changeProvider(value: SearchSelection) {
     setProvider(value)
     if (searchedQuery) {
       void handleSearch(undefined, 1, searchedQuery, { provider: value })
@@ -1644,7 +1519,7 @@ function App() {
 
   async function resolveTrackUrl(
     track: MusicTrack,
-  ): Promise<{ url: string; quality: Quality }> {
+  ): Promise<SourceAudio> {
     if (track.isLocalLibrary && track.filePath) {
       const url = await getLocalMusicFileUrl(track.filePath)
       return {
@@ -1664,32 +1539,10 @@ function App() {
       }
     }
 
-    if (!runtimeRef.current || sourceStatus.state !== 'ready') {
-      throw new Error('请先在设置中导入并启用一个自定义源')
-    }
-    const capability = sourceStatus.capabilities[track.source]
-    if (!capability?.actions.includes('musicUrl')) {
-      throw new Error(
-        `当前自定义源不支持 ${track.source.toUpperCase()} 音乐地址`,
-      )
-    }
-    const quality = pickQuality(
-      track,
-      sourceStatus.capabilities,
-      settings.playQuality,
-    )
-    const result = (await runtimeRef.current.request({
-      source: track.source,
-      action: 'musicUrl',
-      info: {
-        type: track.source === 'local' ? null : quality,
-        musicInfo: track,
-      },
-    })) as {
-      data?: { type?: Quality; url?: string }
-    }
-    if (!result.data?.url) throw new Error('自定义源没有返回播放地址')
-    return { url: result.data.url, quality: result.data.type ?? quality }
+    const quality = pickQuality(track, sourceStatus.capabilities, settings.playQuality)
+    if (track.source !== 'local') return requireSource(track).resolveAudio(track, quality)
+    if (!sourceStatus.capabilities.local?.actions.includes('musicUrl')) throw new Error('当前 LX Music 音源未提供本地播放地址')
+    return resolveLxAudio(runtimeRef.current, track, quality)
   }
 
   async function loadTrackLyrics(track: MusicTrack) {
@@ -1712,8 +1565,10 @@ function App() {
         })) as { data?: LyricPayload }
         if (!result.data) throw new Error('自定义源没有返回歌词')
         nextLyrics = result.data
+      } else if (track.source === 'synology') {
+        nextLyrics = await requireSource(track).lyrics(track, settings)
       } else {
-        nextLyrics = await getBuiltinLyrics(track, settings)
+        nextLyrics = await (sourceFor(track)?.lyrics(track, settings) ?? getBuiltinLyrics(track, settings))
       }
       if (requestId === lyricRequestRef.current) setLyrics(nextLyrics)
     } catch (error) {
@@ -1793,7 +1648,7 @@ function App() {
         cacheWrite: cacheKey ? {
           key: cacheKey,
           quality: resolved.quality,
-          proxy: settingsRef.current.proxy || undefined,
+          proxy: track.source === 'synology' ? undefined : settingsRef.current.proxy || undefined,
         } : undefined,
       })
     } catch (error) {
@@ -1949,8 +1804,9 @@ function App() {
         if (artworkRequestId === artworkRequestRef.current) setArtwork(url)
       })
       .catch(() => {})
-    const cacheKey = !track.filePath && isTauri() && settings.songCacheSizeMb > 0 && activeSourceId
-      ? JSON.stringify([activeSourceId, playbackTrackKey(track), settings.playQuality])
+    const cacheSource = track.source === 'synology' ? track.synology?.connectionId : activeSourceId
+    const cacheKey = !track.filePath && isTauri() && settings.songCacheSizeMb > 0 && cacheSource && (track.source !== 'synology' || sourceFor(track))
+      ? JSON.stringify([cacheSource, playbackTrackKey(track), settings.playQuality])
       : null
     await loadPlaybackAudio(track, requestId, cacheKey)
   }
@@ -2464,15 +2320,17 @@ function App() {
         if (!options.silent) showToast(`已同步到 WALKMAN：${track.name}`)
         return 'downloaded'
       }
-      const { url, quality } = await resolveTrackUrl(track)
+      const { url, quality, extension: sourceExtension } = await resolveTrackUrl(track)
       setDownloadTasks((items) =>
         items.map((item) =>
           item.id === downloadId ? { ...item, quality } : item,
         ),
       )
-      const extension = quality === 'flac' || quality === 'flac24bit' ? 'flac' : 'mp3'
+      const extension = sourceExtension ?? (quality === 'flac' || quality === 'flac24bit' ? 'flac' : 'mp3')
       const fileName = `${sanitizeFileName(`${track.singer} - ${track.name}`)}.${extension}`
-      const coverUrl = await getBuiltinArtwork(track, currentSettings).catch(
+      const coverUrl = await (track.synology
+        ? synologyMediaUrl(track.synology.connectionId, String(track.songmid), 'cover')
+        : getBuiltinArtwork(track, currentSettings)).catch(
         () => null,
       )
       const downloaded = await downloadFile({
@@ -2481,11 +2339,12 @@ function App() {
         url,
         directory: currentSettings.downloadDirectory || undefined,
         fileName,
-        proxy: currentSettings.proxy || undefined,
+        proxy: track.source === 'synology' ? undefined : currentSettings.proxy || undefined,
         metadata: {
           title: track.name,
           artist: track.singer,
           album: track.albumName,
+          importSource: track.source === 'synology' ? 'synology' : undefined,
           coverUrl: coverUrl ?? undefined,
           trackKey,
         },
@@ -2598,209 +2457,6 @@ function App() {
     }
   }
 
-  async function handleLocalSourceImport() {
-    const path = await open({
-      multiple: false,
-      directory: false,
-      title: '选择 LX 自定义源脚本',
-      filters: [{ name: 'JavaScript', extensions: ['js'] }],
-    })
-    if (typeof path !== 'string') return
-    setSourceBusy(true)
-    try {
-      const source = await importCustomSourceFile(path)
-      const list = [...sources, source]
-      setSources(list)
-      await activateSource(source.id, list)
-      showToast(`已导入「${source.name}」`)
-    } catch (error) {
-      showToast(error instanceof Error ? error.message : String(error))
-    } finally {
-      setSourceBusy(false)
-    }
-  }
-
-  async function handleOnlineSourceImport() {
-    const url = onlineSourceUrl.trim()
-    if (!/^https?:\/\//i.test(url)) {
-      showToast('请输入有效的 HTTP 或 HTTPS 地址')
-      return
-    }
-    setSourceBusy(true)
-    try {
-      const response = await requestHttp({
-        url,
-        proxy: settings.proxy || undefined,
-        timeoutMs: 30_000,
-      })
-      if (response.statusCode < 200 || response.statusCode >= 300) {
-        throw new Error(`下载脚本失败：HTTP ${response.statusCode}`)
-      }
-      const source = await importCustomSourceScript(response.bodyText)
-      const list = [...sources, source]
-      setSources(list)
-      setOnlineSourceUrl('')
-      await activateSource(source.id, list)
-      showToast(`已导入「${source.name}」`)
-    } catch (error) {
-      showToast(error instanceof Error ? error.message : String(error))
-    } finally {
-      setSourceBusy(false)
-    }
-  }
-
-  async function handleSourceUpdate() {
-    if (!updateAlert?.updateUrl || sourceBusy || sourceUpdateBusyRef.current) return
-    if (updateAlert.sourceId !== activeSourceId) {
-      setSourceUpdateError('请先切换到提示更新的音源，再重试更新')
-      return
-    }
-    sourceUpdateBusyRef.current = true
-    setSourceUpdateBusy(true)
-    setSourceBusy(true)
-    setSourceUpdateError('')
-    const activationId = sourceActivationRef.current
-    let nextAlert: typeof updateAlert | null = null
-    let candidateActive = false
-    try {
-      const result = await updateSourceFromUrl(
-        updateAlert.sourceId,
-        updateAlert.updateUrl,
-        settingsRef.current.proxy,
-        {
-          request: requestHttp,
-          openExternalUrl,
-          inspect: inspectCustomSourceUpdate,
-          save: async (id, script) => {
-            if (activationId !== sourceActivationRef.current) {
-              throw new Error('当前音源已切换，请重新检查更新')
-            }
-            return updateCustomSourceScript(id, script)
-          },
-          createRuntime: (source) => {
-            const runtime = new SourceRuntime({
-              getProxy: () => settingsRef.current.proxy,
-              onUpdateAlert: (alert) => {
-                if (!source.allowShowUpdateAlert) return
-                const pending = { sourceId: source.id, source: source.name, ...alert }
-                if (!candidateActive) {
-                  nextAlert = pending
-                } else if (runtimeRef.current === runtime) {
-                  setSourceUpdateError('')
-                  setUpdateAlert(pending)
-                }
-              },
-              onOpenDevTools: () => {
-                if (runtimeRef.current === runtime) {
-                  showToast('脚本请求打开调试工具，请在开发模式中检查控制台')
-                }
-              },
-            })
-            return runtime
-          },
-        },
-      )
-      if (result.kind === 'browser') {
-        setUpdateAlert(null)
-        showToast('更新地址已在默认浏览器中打开')
-        return
-      }
-      const { source, runtime, capabilities } = result
-      setSources((items) =>
-        items.map((item) => item.id === source.id ? source : item),
-      )
-      if (activationId === sourceActivationRef.current) {
-        sourceActivationRef.current += 1
-        runtimeRef.current?.dispose()
-        runtimeRef.current = runtime
-        candidateActive = true
-        setSourceStatus({ state: 'ready', capabilities })
-        selectSupportedProvider(capabilities)
-        setUpdateAlert(nextAlert)
-      } else {
-        runtime.dispose()
-        setUpdateAlert(null)
-      }
-      showToast(`已更新「${source.name}」${source.version ? `至 v${source.version}` : ''}`)
-    } catch (error) {
-      setSourceUpdateError(`更新失败：${error instanceof Error ? error.message : String(error)}`)
-    } finally {
-      sourceUpdateBusyRef.current = false
-      setSourceUpdateBusy(false)
-      setSourceBusy(false)
-    }
-  }
-
-  function closeSourceUpdateAlert() {
-    if (sourceUpdateBusyRef.current) return
-    setUpdateAlert(null)
-    setSourceUpdateError('')
-  }
-
-  async function handleLxSourceImport() {
-    if (!lxSourceStatus?.canImport || sourceBusy || lxSourceChecking) return
-    if (lxSourceStatus.sources.length > 1) {
-      setLxSourcePickerOpen(true)
-      return
-    }
-    await importSelectedLxSources(lxSourceStatus.sources.map((source) => source.id))
-  }
-
-  async function importSelectedLxSources(sourceIds: string[]) {
-    setSourceBusy(true)
-    try {
-      const result = await importLxMusicSources(sourceIds)
-      const list = await listCustomSources()
-      setSources(list)
-      const first = result.sources[0]?.source
-      if (first && (sourceIds.length === 1 || !activeSourceId)) {
-        await activateSource(first.id, list)
-      }
-      if (result.failures.length) {
-        showToast(`已添加 ${result.sources.length} 个音源，${result.failures.length} 个导入失败`)
-      } else {
-        showToast(`已从 LX Music 添加 ${result.sources.length} 个音源`)
-        setLxSourcePickerOpen(false)
-      }
-      return result
-    } catch (error) {
-      showToast(error instanceof Error ? error.message : String(error))
-      throw error
-    } finally {
-      setSourceBusy(false)
-    }
-  }
-
-  async function handleRemoveSource(source: CustomSourceInfo) {
-    if (!window.confirm(`确定移除自定义源「${source.name}」吗？`)) return
-    try {
-      const list = await removeCustomSource(source.id)
-      setSources(list)
-      if (source.id === activeSourceId) {
-        const next = list[0]?.id ?? ''
-        await activateSource(next, list)
-      }
-    } catch (error) {
-      showToast(error instanceof Error ? error.message : String(error))
-    }
-  }
-
-  async function handleToggleUpdateAlert(source: CustomSourceInfo) {
-    const enabled = !source.allowShowUpdateAlert
-    try {
-      await setCustomSourceUpdateAlert(source.id, enabled)
-      setSources((items) =>
-        items.map((item) =>
-          item.id === source.id
-            ? { ...item, allowShowUpdateAlert: enabled }
-            : item,
-        ),
-      )
-    } catch (error) {
-      showToast(error instanceof Error ? error.message : String(error))
-    }
-  }
-
   async function chooseDownloadDirectory() {
     try {
       const directory = await open({
@@ -2855,6 +2511,7 @@ function App() {
 
   const navItems: Array<{ id: View; label: string; icon: typeof Search }> = [
     { id: 'search', label: '搜索', icon: Search },
+    ...(synology.connected.length || view === 'nas' ? [{ id: 'nas' as const, label: '群晖音乐库', icon: HardDrive }] : []),
     { id: 'library', label: '我的列表', icon: Library },
     { id: 'downloads', label: '下载', icon: Download },
     { id: 'settings', label: '设置', icon: Settings },
@@ -2863,7 +2520,7 @@ function App() {
   return (
     <CoverCacheProvider
       proxy={settings.proxy}
-      retryKey={`${view}:${activePlaylistId}:${albumDetail?.album.id ?? ''}:${searchedQuery}:${page}:${playlistImportOpen}`}
+      retryKey={`${view}:${activePlaylistId}:${albumDetail?.album.id ?? ''}:${searchedQuery}:${page}:${playlistImportOpen}:${musicSourcesKey}`}
     >
     <div className="app-shell" onPointerDownCapture={event => { downloadPointerRef.current = { x: event.clientX, y: event.clientY } }}>
       <audio
@@ -2978,21 +2635,21 @@ function App() {
         <div className="sidebar-source-card">
           <div className="source-card-heading">
             <span
-              className={`status-dot ${sourceStatus.state}`}
+              className={`status-dot ${hasConnectedSource ? 'ready' : sourceStatus.state}`}
               aria-hidden="true"
             />
-            <span>自定义源</span>
+            <span>音乐源</span>
           </div>
-          <strong>{activeSource?.name ?? '尚未配置'}</strong>
+          <strong>{connectedSourceCount ? `${connectedSourceCount} 个音源已连接` : '尚未连接'}</strong>
           <small>
-            {sourceStatus.state === 'ready'
-              ? `${Object.keys(sourceStatus.capabilities).length} 个平台可用`
+            {hasConnectedSource
+              ? [sourceStatus.state === 'ready' && 'LX Music', ...synology.connected.map(({ name }) => name)].filter(Boolean).join(' · ')
               : sourceStatus.state === 'loading'
                 ? '正在初始化…'
-                : sourceStatus.message ?? '前往设置导入脚本'}
+                : '在设置中管理音乐源'}
           </small>
           <button onClick={() => { setSettingsTab('sources'); setView('settings') }}>
-            {sources.length ? `管理 ${sources.length} 个音源` : '管理音源'}
+            管理音源
           </button>
         </div>
       </aside>
@@ -3005,27 +2662,30 @@ function App() {
             {view === 'library' && '我的列表'}
             {view === 'downloads' && '下载管理'}
             {view === 'walkman' && 'WALKMAN 音乐管理'}
+            {view === 'nas' && '群晖音乐库'}
             {view === 'settings' && '偏好设置'}
           </div>
-          <div
-            className={`source-switcher ${sourceStatus.state}`}
-            title={
-              sourceStatus.state === 'ready'
-                ? `当前音源：${activeSource?.name ?? ''}`
-                : sourceStatus.message ?? '音源未就绪'
-            }
-          >
-            <span className={`status-dot ${sourceStatus.state}`} />
-            <Select
-              label="切换当前音源"
-              value={activeSourceId}
-              options={sources.length
-                ? sources.map((source) => ({ value: source.id, label: source.name }))
-                : [{ value: '', label: '未配置音源' }]}
-              onChange={(id) => void activateSource(id, sources, true)}
-              disabled={!sources.length}
-            />
-          </div>
+          {selectedProvider && (
+            <div className="source-switcher">
+              <span className="status-dot ready" aria-hidden="true" />
+              <Select<SearchSelection>
+                label="切换搜索音源"
+                value={selectedProvider}
+                options={[
+                  ...(showAllSources ? [{ value: 'all' as const, label: '全部音源' }] : []),
+                  ...musicSources.map(({ id, name, kind }) => ({
+                    value: id,
+                    label: name,
+                    group: kind === 'lx' ? 'LX Music' : '群晖 Audio Station',
+                  })),
+                ]}
+                onChange={(selection) => {
+                  setView('search')
+                  changeProvider(selection)
+                }}
+              />
+            </div>
+          )}
         </header>
 
         <div
@@ -3037,14 +2697,19 @@ function App() {
             <SearchView
               query={query}
               setQuery={setQuery}
-              provider={provider}
+              provider={selectedProvider}
               setProvider={changeProvider}
+              musicSources={musicSources}
+              artistSource={artist ? sourceFor(artist) : undefined}
+              sourceName={sourceName}
+              onManageSources={() => { setSettingsTab('sources'); setView('settings') }}
               searchMode={searchMode}
               setSearchMode={changeSearchMode}
               capabilities={sourceStatus.capabilities}
               playQuality={settings.playQuality}
               searching={searching}
               searchError={searchError}
+              searchWarning={searchWarning}
               results={searchResults}
               albums={albumResults}
               artists={artistResults}
@@ -3081,6 +2746,15 @@ function App() {
               onFavorite={setPlaylistPickerTrack}
               onDownload={requestTrackDownload}
               getDownloadState={getTrackDownloadState}
+            />
+          )}
+
+          {view === 'nas' && (
+            <SynologyLibrary
+              sources={synology.connected}
+              onConnect={() => { setSettingsTab('sources'); setView('settings') }}
+              onPlay={(track, list) => void playTrack(track, list)}
+              onDownload={requestTrackDownload}
             />
           )}
 
@@ -3182,7 +2856,7 @@ function App() {
                                   : album.songCount && `${album.songCount} 首`,
                               ]
                                 .filter(Boolean)
-                                .join(' · ') || providerNames[album.source]}
+                                .join(' · ') || musicSourceName(album)}
                             </small>
                           </div>
                         </button>
@@ -3254,7 +2928,7 @@ function App() {
             />
           )}
 
-          {view === 'walkman' && <WalkmanPage devices={walkmanDevices} deviceError={walkmanError} downloads={downloadedFiles} settings={settings} onBack={() => setView('downloads')} onRefreshDevices={refreshWalkmanDevices} onDownloadsChanged={() => setDownloadsRefreshToken(token => token + 1)} />}
+          {view === 'walkman' && <WalkmanPage devices={walkmanDevices} deviceError={walkmanError} downloads={downloadedFiles} settings={settings} sources={musicSources} onBack={() => setView('downloads')} onRefreshDevices={refreshWalkmanDevices} onDownloadsChanged={() => setDownloadsRefreshToken(token => token + 1)} />}
 
           {view === 'settings' && (
             <SettingsView
@@ -3262,21 +2936,8 @@ function App() {
               onTabChange={setSettingsTab}
               settings={settings}
               setSettings={setSettings}
-              sources={sources}
-              activeSourceId={activeSourceId}
-              sourceStatus={sourceStatus}
-              sourceBusy={sourceBusy}
-              lxSourceStatus={lxSourceStatus}
-              lxSourceChecking={lxSourceChecking}
-              onlineSourceUrl={onlineSourceUrl}
-              setOnlineSourceUrl={setOnlineSourceUrl}
-              onActivate={(id) => void activateSource(id, sources, true)}
-              onLocalImport={() => void handleLocalSourceImport()}
-              onOnlineImport={() => void handleOnlineSourceImport()}
-              onLxImport={() => void handleLxSourceImport().catch(() => {})}
-              onRemove={(source) => void handleRemoveSource(source)}
-              onToggleUpdate={(source) => void handleToggleUpdateAlert(source)}
               onChooseDirectory={() => void chooseDownloadDirectory()}
+              sourcePanels={<><LxSourceSettings lx={lx} /><SynologySettings sources={synology} /></>}
               updatePanel={
                 <AppUpdatePanel
                   updater={appUpdate.updater}
@@ -3427,81 +3088,7 @@ function App() {
         />
       )}
 
-      {lxSourcePickerOpen && lxSourceStatus && (
-        <LxSourceImportModal
-          sources={lxSourceStatus.sources}
-          busy={sourceBusy}
-          onImport={importSelectedLxSources}
-          onClose={() => { if (!sourceBusy) setLxSourcePickerOpen(false) }}
-        />
-      )}
-
-      {updateAlert && (
-        <div className="modal-backdrop" onClick={closeSourceUpdateAlert}>
-          <div
-            className="modal-card source-update-modal"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="source-update-title"
-            aria-busy={sourceUpdateBusy}
-            onClick={(event) => event.stopPropagation()}
-          >
-            <button
-              className="modal-close"
-              onClick={closeSourceUpdateAlert}
-              disabled={sourceUpdateBusy}
-              aria-label="关闭音源更新提示"
-            >
-              <X size={18} />
-            </button>
-            <div className="modal-icon">
-              <RefreshCw size={22} />
-            </div>
-            <h2 id="source-update-title">发现音源更新</h2>
-            <p className="modal-source">{updateAlert.source}</p>
-            <UpdateNotes className="source-update-notes">{updateAlert.log}</UpdateNotes>
-            {sourceUpdateError && (
-              <p className="source-update-error" role="alert">{sourceUpdateError}</p>
-            )}
-            <div className="modal-actions">
-              {updateAlert.updateUrl && (
-                <button
-                  className="secondary-button"
-                  onClick={async () => {
-                    try {
-                      await navigator.clipboard.writeText(updateAlert.updateUrl!)
-                      showToast('更新地址已复制')
-                    } catch {
-                      showToast('复制失败，请稍后重试')
-                    }
-                  }}
-                >
-                  复制更新地址
-                </button>
-              )}
-              <button
-                className={updateAlert.updateUrl ? 'secondary-button' : 'primary-button'}
-                onClick={closeSourceUpdateAlert}
-                disabled={sourceUpdateBusy}
-              >
-                知道了
-              </button>
-              {updateAlert.updateUrl && (
-                <button
-                  className="primary-button"
-                  onClick={() => void handleSourceUpdate()}
-                  disabled={sourceBusy || sourceUpdateBusy}
-                >
-                  {sourceUpdateBusy
-                    ? <LoaderCircle className="spin" size={15} />
-                    : <RefreshCw size={15} />}
-                  {sourceUpdateBusy ? '更新中…' : '立即更新'}
-                </button>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
+      <LxSourceDialogs lx={lx} notify={showToast} />
 
       {playlistPickerTrack && (
         <PlaylistPicker
@@ -3520,6 +3107,7 @@ function App() {
         <AlbumTrackEditor
           album={albumToEdit}
           settings={settings}
+          sources={musicSources}
           onSave={(groups) => saveAlbumEdits(albumToEdit.album, groups)}
           onClose={() => setAlbumToEdit(null)}
         />
@@ -3725,14 +3313,19 @@ interface SearchViewProps {
   canChooseDownloadDestination: boolean
   query: string
   setQuery: (value: string) => void
-  provider: OnlineSourceKey
-  setProvider: (value: OnlineSourceKey) => void
+  provider?: SearchSelection
+  setProvider: (value: SearchSelection) => void
+  musicSources: MusicSource[]
+  artistSource?: MusicSource
+  sourceName: (item: MusicTrack | AlbumSummary | ArtistSummary) => string
+  onManageSources: () => void
   searchMode: SearchMode
   setSearchMode: (value: SearchMode) => void
   capabilities: SourceCapabilities
   playQuality: Quality
   searching: boolean
   searchError: string
+  searchWarning: string
   results: MusicTrack[]
   albums: AlbumSummary[]
   artists: ArtistSummary[]
@@ -3773,8 +3366,10 @@ function SearchView(props: SearchViewProps) {
   const isAlbumMode = props.searchMode === 'album'
   const isArtistMode = props.searchMode === 'artist'
   const shownAlbum = props.albumDetail?.album ?? props.albumTarget
-  const showArtistPage = props.artist !== null && shownAlbum === null
+  const showArtistPage = props.artist !== null && !!props.artistSource && shownAlbum === null
   const albumFavorited = props.savedAlbum !== undefined
+  const sourceLabel = props.provider === 'all' ? '全部音源' : props.musicSources.find(({ id }) => id === props.provider)?.name ?? ''
+  const showAll = canSearchAllSources(props.musicSources)
   const trackGroups = props.savedAlbum?.trackGroups
   const albumHasPendingDownloads = detailTracks.length > 0 && (props.canChooseDownloadDestination || detailTracks.some(
     (track) => props.getDownloadState(track).status !== 'done',
@@ -3784,7 +3379,7 @@ function SearchView(props: SearchViewProps) {
     : shownAlbum?.singer ?? searchResultDescription()
 
   function searchResultDescription() {
-    const source = providerNames[props.provider]
+    const source = sourceLabel
     if (props.searching || props.searchError) return source
     if (isArtistMode) {
       if (!props.searchedQuery) return '输入歌手名称开始搜索'
@@ -3807,7 +3402,6 @@ function SearchView(props: SearchViewProps) {
           <div className="search-hero-intro-body">
             <span className="eyebrow">SEARCH · PLAY · KEEP</span>
             <h1>找到想听的声音</h1>
-            <p>搜索公开音乐信息，通过你自己的 LX 兼容音源获取播放地址。</p>
           </div>
         </div>
         <div className="search-controls">
@@ -3815,13 +3409,15 @@ function SearchView(props: SearchViewProps) {
             <Search size={22} />
             <input
               value={props.query}
+              aria-label="搜索音乐"
+              disabled={!props.provider}
               onChange={(event) => props.setQuery(event.target.value)}
               placeholder={
                 isArtistMode ? '搜索歌手' : isAlbumMode ? '搜索专辑或歌手' : '搜索歌曲、歌手或专辑'
               }
               autoFocus
             />
-            <button type="submit" disabled={props.searching}>
+            <button type="submit" disabled={props.searching || !props.provider}>
               {props.searching ? <LoaderCircle className="spin" size={18} /> : '搜索'}
             </button>
           </form>
@@ -3850,30 +3446,34 @@ function SearchView(props: SearchViewProps) {
               </button>
             </div>
             <div className="provider-tabs">
-              {(Object.keys(providerNames) as OnlineSourceKey[]).map((source) => {
-                const playable =
-                  props.capabilities[source]?.actions.includes('musicUrl') ?? false
-                return (
+              {showAll && (
+                <button className={props.provider === 'all' ? 'active' : ''} aria-pressed={props.provider === 'all'} onClick={() => props.setProvider('all')}>全部音源</button>
+              )}
+              {props.musicSources.map(({ id, name, playable }) => (
                   <button
-                    key={source}
-                    className={props.provider === source ? 'active' : ''}
-                    onClick={() => props.setProvider(source)}
-                    title={playable ? '当前音源可播放' : '可搜索，但当前音源未声明支持'}
+                    key={id}
+                    className={props.provider === id ? 'active' : ''}
+                    aria-pressed={props.provider === id}
+                    onClick={() => props.setProvider(id)}
+                    title={playable ? '可搜索和播放' : '可搜索'}
                   >
-                    {providerNames[source]}
+                    {name}
                     <span className={playable ? 'available' : ''} />
                   </button>
-                )
-              })}
+              ))}
             </div>
           </div>
         </div>
       </section>
 
-      {props.artist && (
+      {!props.provider && !shownAlbum && !props.artist && (
+        <EmptyState icon={<Music2 size={30} />} title="连接音乐源后开始搜索" description="可启用 LX Music 或连接群晖 Audio Station。" action="管理音源" onAction={props.onManageSources} />
+      )}
+      {props.artist && props.artistSource && (
         <ArtistPage
           key={`${props.artist.source}_${props.artist.id}`}
           artist={props.artist}
+          source={props.artistSource}
           settings={props.settings}
           scrollRootRef={props.scrollRootRef}
           hidden={!showArtistPage}
@@ -3881,7 +3481,7 @@ function SearchView(props: SearchViewProps) {
           onOpenAlbum={props.onOpenAlbum}
         />
       )}
-      {!showArtistPage && <section className="results-section">
+      {!showArtistPage && (props.provider || shownAlbum) && <section className="results-section">
         <div className="results-heading">
           <div>
             <h2>
@@ -3926,6 +3526,7 @@ function SearchView(props: SearchViewProps) {
             )
           )}
         </div>
+        {props.searchWarning && !props.searchError && !shownAlbum && <p className="artist-message" role="status">{props.searchWarning}</p>}
         {props.searchError ? (
           <div className="inline-error" role="alert">
             <CircleAlert size={20} />
@@ -3940,7 +3541,7 @@ function SearchView(props: SearchViewProps) {
             <span>
               {shownAlbum
                 ? '正在加载专辑曲目…'
-                : `正在搜索${isArtistMode ? '歌手' : isAlbumMode ? '专辑' : providerNames[props.provider]}…`}
+                : `正在搜索${isArtistMode ? '歌手' : isAlbumMode ? '专辑' : sourceLabel}…`}
             </span>
           </div>
         ) : props.albumDetail ? (
@@ -3951,7 +3552,7 @@ function SearchView(props: SearchViewProps) {
               </div>
               <div>
                 <span className="eyebrow">
-                  {providerNames[props.albumDetail.album.source]} · ALBUM
+                  {props.sourceName(props.albumDetail.album)}
                 </span>
                 <strong>{props.albumDetail.album.name}</strong>
                 <p>
@@ -4050,12 +3651,13 @@ function SearchView(props: SearchViewProps) {
             })}
           </>
         ) : isArtistMode ? (
-          props.searchedQuery && <ArtistResults artists={props.artists} onOpen={props.onOpenArtist} />
+          props.searchedQuery && <ArtistResults artists={props.artists} onOpen={props.onOpenArtist} sourceName={props.provider === 'all' ? props.sourceName : undefined} />
         ) : isAlbumMode ? (
-          <AlbumGrid albums={props.albums} onOpen={props.onOpenAlbum} />
+          <AlbumGrid albums={props.albums} onOpen={props.onOpenAlbum} sourceName={props.sourceName} />
         ) : props.results.length ? (
           <TrackTable
             tracks={props.results}
+            sourceName={props.provider === 'all' ? props.sourceName : undefined}
             favoriteTrackIds={props.favoriteTrackIds}
             capabilities={props.capabilities}
             playQuality={props.playQuality}
@@ -4065,7 +3667,7 @@ function SearchView(props: SearchViewProps) {
             getDownloadState={props.getDownloadState}
             onOpenAlbum={props.onOpenTrackAlbum}
           />
-        ) : null}
+        ) : props.searchedQuery ? <p className="artist-message" role="status">没有找到匹配的歌曲</p> : null}
       </section>}
     </>
   )
@@ -4074,6 +3676,7 @@ function SearchView(props: SearchViewProps) {
 interface TrackTableProps {
   tracks: MusicTrack[]
   virtualize?: boolean
+  sourceName?: (track: MusicTrack) => string
   favoriteTrackIds: ReadonlySet<string>
   capabilities: SourceCapabilities
   playQuality: Quality
@@ -4198,6 +3801,7 @@ const TrackRow = memo(function TrackRow({
   getDownloadState,
   onOpenAlbum,
   onTrackMenu,
+  sourceName,
 }: Omit<TrackTableProps, 'tracks' | 'virtualize'> & { track: MusicTrack; index: number; top?: number }) {
   const liked = favoriteTrackIds.has(playbackTrackKey(track))
   const playbackQuality = pickQuality(track, capabilities, playQuality)
@@ -4224,7 +3828,7 @@ const TrackRow = memo(function TrackRow({
         <Artwork track={track} size="small" />
         <div>
           <strong title={track.name}>{track.name}</strong>
-          <span title={track.singer}>{track.singer || '未知歌手'}</span>
+          <span title={track.singer}>{track.singer || '未知歌手'}{sourceName && ` · ${sourceName(track)}`}</span>
         </div>
       </div>
       <button
@@ -4538,7 +4142,7 @@ function DownloadsView(props: DownloadsViewProps) {
                   <strong>{file.title}</strong>
                   <span>
                     {file.artist || '未知艺术家'} ·{' '}
-                    {file.album || '未知专辑'} · {file.format.toUpperCase()}{file.importSource && <span className="download-origin">{file.importSource} 导入</span>}
+                    {file.album || '未知专辑'} · {file.format.toUpperCase()}{file.importSource && <span className="download-origin">{file.importSource === 'synology' ? '群晖 NAS' : `${file.importSource} 导入`}</span>}
                   </span>
                 </span>
               </button>
@@ -4585,22 +4189,9 @@ interface SettingsViewProps {
   setSettings: (
     value: AppSettings | ((current: AppSettings) => AppSettings),
   ) => void
-  sources: CustomSourceInfo[]
-  activeSourceId: string
-  sourceStatus: SourceStatus
-  sourceBusy: boolean
-  lxSourceStatus: LxMusicSourceStatus | null
-  lxSourceChecking: boolean
-  onlineSourceUrl: string
-  setOnlineSourceUrl: (value: string) => void
-  onActivate: (id: string) => void
-  onLocalImport: () => void
-  onOnlineImport: () => void
-  onLxImport: () => void
-  onRemove: (source: CustomSourceInfo) => void
-  onToggleUpdate: (source: CustomSourceInfo) => void
   onChooseDirectory: () => void
   updatePanel: React.ReactNode
+  sourcePanels: React.ReactNode
 }
 
 function SettingsView(props: SettingsViewProps) {
@@ -4610,7 +4201,6 @@ function SettingsView(props: SettingsViewProps) {
         <div>
           <span className="eyebrow">PREFERENCES</span>
           <h1>设置</h1>
-          <p>播放、下载和自定义源都只在本机生效。</p>
         </div>
       </div>
 
@@ -4840,159 +4430,7 @@ function SettingsView(props: SettingsViewProps) {
         {props.tab === 'lyrics' && <LyricLoopSettings settings={props.settings} setSettings={props.setSettings} />}
         {props.tab === 'updates' && props.updatePanel}
 
-        {props.tab === 'sources' && (
-        <div className="settings-card source-manager-card">
-          <div className="settings-card-title">
-            <div className="settings-icon accent">
-              <Music2 size={19} />
-            </div>
-            <div>
-              <h2>音源管理</h2>
-              <p>可导入多个音源，同时仅启用一个</p>
-            </div>
-            <span className={`connection-badge ${props.sourceStatus.state}`}>
-              {props.sourceStatus.state === 'ready'
-                ? `${props.sources.length} 个 · 运行中`
-                : props.sourceStatus.state === 'loading'
-                  ? '初始化'
-                  : props.sourceStatus.state === 'error'
-                    ? '异常'
-                    : '未启用'}
-            </span>
-          </div>
-
-          {props.sourceStatus.state === 'error' && (
-            <div className="source-error">
-              <CircleAlert size={18} />
-              <span>{props.sourceStatus.message}</span>
-              {props.activeSourceId && (
-                <button
-                  onClick={() => props.onActivate(props.activeSourceId)}
-                  disabled={props.sourceBusy}
-                >
-                  <RefreshCw size={14} />
-                  重试
-                </button>
-              )}
-            </div>
-          )}
-
-          <div className="source-import-row">
-            <button
-              className="secondary-button"
-              onClick={props.onLocalImport}
-              disabled={props.sourceBusy}
-            >
-              <Upload size={17} />
-              本地导入
-            </button>
-            <button
-              className="secondary-button"
-              onClick={props.onLxImport}
-              title={props.lxSourceChecking ? '正在检测 LX Music 所有音源…' : props.lxSourceStatus?.message}
-              disabled={props.sourceBusy || props.lxSourceChecking || !props.lxSourceStatus?.canImport}
-            >
-              {props.lxSourceChecking ? <LoaderCircle className="spin" size={16} /> : <Music2 size={17} />}
-              从 LX Music 导入
-            </button>
-            <div className="online-import">
-              <input
-                value={props.onlineSourceUrl}
-                onChange={(event) => props.setOnlineSourceUrl(event.target.value)}
-                placeholder="https://example.com/source.js"
-              />
-              <button
-                onClick={props.onOnlineImport}
-                disabled={props.sourceBusy}
-                aria-label="在线导入"
-              >
-                {props.sourceBusy ? (
-                  <LoaderCircle className="spin" size={17} />
-                ) : (
-                  <Plus size={18} />
-                )}
-              </button>
-            </div>
-          </div>
-
-          <div className="source-list">
-            {props.sources.map((source) => {
-              const active = source.id === props.activeSourceId
-              return (
-                <div className={`source-item ${active ? 'active' : ''}`} key={source.id}>
-                  <button
-                    className="source-radio"
-                    onClick={() => props.onActivate(source.id)}
-                    aria-label={`启用 ${source.name}`}
-                    aria-pressed={active}
-                    title={active ? '当前使用的音源' : `切换到 ${source.name}`}
-                  >
-                    <span />
-                  </button>
-                  <div className="source-item-main">
-                    <div>
-                      <strong>{source.name}</strong>
-                      {source.version && <em>v{source.version}</em>}
-                    </div>
-                    <p>{source.description || '没有描述'}</p>
-                    <small>
-                      {source.author || '未知作者'}
-                      {active ? (
-                        <>
-                          {' · '}
-                          {props.sourceStatus.state === 'loading'
-                            ? '正在切换…'
-                            : props.sourceStatus.state === 'error'
-                              ? '当前使用 · 初始化失败'
-                              : `当前使用${
-                                  props.sourceStatus.state === 'ready'
-                                    ? ` · ${Object.keys(
-                                        props.sourceStatus.capabilities,
-                                      )
-                                        .map((key) => key.toUpperCase())
-                                        .join(' / ')}`
-                                    : ''
-                                }`}
-                        </>
-                      ) : (
-                        ' · 点击左侧切换'
-                      )}
-                    </small>
-                  </div>
-                  <label className="switch" title="允许显示更新提示">
-                    <input
-                      type="checkbox"
-                      checked={source.allowShowUpdateAlert}
-                      onChange={() => props.onToggleUpdate(source)}
-                    />
-                    <span />
-                  </label>
-                  <button
-                    className="icon-button danger"
-                    onClick={() => props.onRemove(source)}
-                    aria-label="移除"
-                  >
-                    <Trash2 size={16} />
-                  </button>
-                </div>
-              )
-            })}
-            {!props.sources.length && (
-              <div className="source-empty">
-                <Music2 size={24} />
-                <strong>还没有自定义源</strong>
-                <span>导入 LX Music Desktop 自定义源脚本后即可播放和下载。</span>
-              </div>
-            )}
-          </div>
-          <div className="source-security-note">
-            <CircleAlert size={16} />
-            <span>
-              脚本运行在独立 Web Worker 中；只有 LX 协议桥接的网络、加密和压缩能力可用。
-            </span>
-          </div>
-        </div>
-        )}
+        {props.tab === 'sources' && props.sourcePanels}
       </div>
     </section>
   )

@@ -14,7 +14,7 @@ export interface MusicTrack {
   id: string
   name: string
   singer: string
-  source: SourceKey
+  source: SourceKey | 'synology'
   songmid: string | number
   interval: string | null
   albumName: string
@@ -37,6 +37,7 @@ export interface MusicTrack {
   ext?: string
   isLocalLibrary?: boolean
   downloadKey?: string
+  synology?: { connectionId: string; albumArtist?: string; rating: number }
 }
 
 export interface LocalMusicMetadata {
@@ -62,11 +63,12 @@ export interface AlbumSummary {
   id: string
   name: string
   singer: string
-  source: OnlineSourceKey
+  source: OnlineSourceKey | 'synology'
   img: string | null
   publishTime?: string
   songCount?: number
   albumMid?: string
+  synology?: { connectionId: string; albumArtist: string }
 }
 
 export interface AlbumSearchResult {
@@ -85,12 +87,13 @@ export interface AlbumDetail {
 export interface ArtistSummary {
   id: string
   name: string
-  source: OnlineSourceKey
+  source: OnlineSourceKey | 'synology'
   img: string | null
   alias?: string
   region?: string
   albumCount?: number
   bio?: string
+  synology?: { connectionId: string }
 }
 
 export interface ArtistSearchResult {

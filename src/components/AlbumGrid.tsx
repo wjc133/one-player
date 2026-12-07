@@ -1,11 +1,12 @@
 import { Music2 } from 'lucide-react'
-import { providerNames } from '../lib/providers'
+import { musicSourceName } from '../lib/musicSources'
 import type { AlbumSummary } from '../types'
 import { CachedCover } from './CachedCover'
 
-export function AlbumGrid({ albums, onOpen }: {
+export function AlbumGrid({ albums, onOpen, sourceName = musicSourceName }: {
   albums: AlbumSummary[]
   onOpen: (album: AlbumSummary) => void
+  sourceName?: (album: AlbumSummary) => string
 }) {
   if (!albums.length) return null
 
@@ -26,7 +27,8 @@ export function AlbumGrid({ albums, onOpen }: {
             <small>
               {[album.publishTime, album.songCount && `${album.songCount} 首`]
                 .filter(Boolean)
-                .join(' · ') || providerNames[album.source]}
+                .concat(sourceName(album))
+                .join(' · ')}
             </small>
           </div>
         </button>

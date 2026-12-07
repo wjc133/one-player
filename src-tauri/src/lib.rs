@@ -10,6 +10,7 @@ mod playlist_import;
 mod playlist_store;
 mod song_cache;
 mod source_store;
+mod synology;
 mod walkman;
 
 use std::sync::Mutex;
@@ -30,6 +31,7 @@ pub fn run() {
         .manage(cover_cache::CoverCache::default())
         .manage(song_cache::SongCache::default())
         .manage(desktop::DesktopState::default())
+        .manage(synology::Synology::default())
         .setup(|app| {
             desktop::setup(app)?;
             Ok(())
@@ -51,6 +53,10 @@ pub fn run() {
             source_store::update_custom_source_script,
             source_store::remove_custom_source,
             source_store::set_custom_source_update_alert,
+            synology::connect_synology,
+            synology::disconnect_synology,
+            synology::synology_request,
+            synology::synology_media_url,
             network::proxy_http_request,
             cover_cache::get_cached_cover,
             song_cache::set_song_cache_limit,

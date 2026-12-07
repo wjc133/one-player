@@ -1340,6 +1340,8 @@ export const getAlbumDetail = (
       return getNeteaseAlbumDetail(album, settings)
     case 'mg':
       return getMiguAlbumDetail(album, settings)
+    case 'synology':
+      return Promise.reject(new Error('请通过群晖音源加载专辑'))
   }
 }
 
@@ -1550,6 +1552,8 @@ const requestMiguArtistPage = async (path: 'index/v1.0' | 'info/v1.1' | 'album/v
 export const getArtistProfile = async (artist: ArtistSummary, settings: AppSettings): Promise<ArtistSummary> => {
   const id = encodeURIComponent(artist.id)
   switch (artist.source) {
+    case 'synology':
+      return artist
     case 'kw': {
       if (artist.img) return artist
       const data = await requestJson<{ hts_pic?: string; pic?: string }>(
@@ -1718,6 +1722,7 @@ const getArtistAlbums = async (
 
 export const createArtistAlbumLoader = (artist: ArtistSummary, settings: AppSettings) => {
   const { source } = artist
+  if (source === 'synology') return (_page: number): Promise<ArtistAlbumPage> => Promise.reject(new Error('请通过群晖音源加载歌手专辑'))
   if (source !== 'mg') return (page: number) => getArtistAlbums(artist, source, page, settings)
 
   const pageSize = 10
@@ -1934,6 +1939,8 @@ export const getBuiltinLyrics = (
   settings: AppSettings,
 ) => {
   switch (track.source) {
+    case 'synology':
+      return Promise.reject(new Error('请通过群晖音源加载歌词'))
     case 'kw':
       return getKuwoLyrics(track, settings)
     case 'kg':

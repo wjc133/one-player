@@ -1,4 +1,4 @@
-import { CircleAlert, ListMusic, LoaderCircle, Merge, Pencil, Trash2, X } from 'lucide-react'
+import { CircleAlert, ListMusic, LoaderCircle, Merge, Pencil, Plus, Trash2, X } from 'lucide-react'
 import { type ReactNode, useEffect, useId, useRef, useState } from 'react'
 import type { PlayList } from '../types'
 import { PlaylistDestinationPicker } from './PlaylistDestinationPicker'
@@ -68,6 +68,8 @@ function PlaylistDialog(props: {
 
 export function PlaylistRenameDialog(props: {
   playlist: PlayList
+  title?: string
+  creating?: boolean
   onRename: (name: string) => Promise<void>
   onClose: () => void
 }) {
@@ -82,7 +84,7 @@ export function PlaylistRenameDialog(props: {
     setBusy(true)
     setError('')
     try {
-      await props.onRename(name)
+      await props.onRename(name.trim())
       props.onClose()
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason))
@@ -93,7 +95,7 @@ export function PlaylistRenameDialog(props: {
   }
 
   return (
-    <PlaylistDialog title="重命名歌单" icon={<Pencil size={22} />} busy={busy} onClose={props.onClose} onSubmit={() => void submit()}>
+    <PlaylistDialog title={props.title ?? '重命名歌单'} icon={props.creating ? <Plus size={22} /> : <Pencil size={22} />} busy={busy} onClose={props.onClose} onSubmit={() => void submit()}>
       <label className="playlist-name-label">
         歌单名称
         <input className="setting-input" value={name} onChange={(event) => setName(event.target.value)} maxLength={30} disabled={busy} />
@@ -103,7 +105,7 @@ export function PlaylistRenameDialog(props: {
         <button type="button" className="secondary-button" onClick={props.onClose} disabled={busy}>取消</button>
         <button type="submit" className="primary-button" disabled={busy || !name.trim()}>
           {busy && <LoaderCircle className="spin" size={15} />}
-          {busy ? '保存中…' : '保存'}
+          {busy ? '保存中…' : props.creating ? '新建' : '保存'}
         </button>
       </div>
     </PlaylistDialog>

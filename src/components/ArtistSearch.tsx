@@ -1,6 +1,6 @@
 import { ChevronLeft, CircleAlert, LoaderCircle, UserRound } from 'lucide-react'
 import { type RefObject, useEffect, useMemo, useRef, useState } from 'react'
-import { createArtistAlbumLoader, getArtistProfile, providerNames } from '../lib/providers'
+import { musicSourceName, type MusicSource } from '../lib/musicSources'
 import type { AlbumSummary, AppSettings, ArtistSummary } from '../types'
 import { AlbumGrid } from './AlbumGrid'
 import { CachedCover } from './CachedCover'
@@ -22,9 +22,10 @@ function artistMetadata(artist: ArtistSummary) {
   ].filter(Boolean).join(' · ')
 }
 
-export function ArtistResults({ artists, onOpen }: {
+export function ArtistResults({ artists, onOpen, sourceName }: {
   artists: ArtistSummary[]
   onOpen: (artist: ArtistSummary) => void
+  sourceName?: (artist: ArtistSummary) => string
 }) {
   if (!artists.length) {
     return <p className="artist-message" role="status">没有找到匹配的歌手</p>
@@ -33,7 +34,7 @@ export function ArtistResults({ artists, onOpen }: {
   return (
     <div className="album-grid">
       {artists.map((artist) => {
-        const metadata = artistMetadata(artist)
+        const metadata = [artistMetadata(artist), sourceName?.(artist)].filter(Boolean).join(' · ')
         return (
           <button
             className="album-card artist-card"
@@ -54,8 +55,9 @@ export function ArtistResults({ artists, onOpen }: {
   )
 }
 
-export function ArtistPage({ artist, settings, scrollRootRef, hidden, onBack, onOpenAlbum }: {
+export function ArtistPage({ artist, source, settings, scrollRootRef, hidden, onBack, onOpenAlbum }: {
   artist: ArtistSummary
+  source: MusicSource
   settings: AppSettings
   scrollRootRef: RefObject<HTMLDivElement | null>
   hidden: boolean
@@ -69,11 +71,11 @@ export function ArtistPage({ artist, settings, scrollRootRef, hidden, onBack, on
   const { page, status, list } = albumLoad
   const canLoadMore = status === 'ready' && albumLoad.hasMore
   const albumFooter = useRef<HTMLDivElement>(null)
-  const loadAlbums = useMemo(() => createArtistAlbumLoader(artist, settings), [artist, settings])
+  const loadAlbums = useMemo(() => source.artistAlbums(artist, settings), [artist, settings, source])
 
   useEffect(() => {
     let active = true
-    void getArtistProfile(artist, settings).then(
+    void source.artist(artist, settings).then(
       (result) => {
         if (!active) return
         setProfile(result)
@@ -84,7 +86,7 @@ export function ArtistPage({ artist, settings, scrollRootRef, hidden, onBack, on
       },
     )
     return () => { active = false }
-  }, [artist, settings])
+  }, [artist, settings, source])
 
   useEffect(() => {
     if (status !== 'loading') return
@@ -143,7 +145,7 @@ export function ArtistPage({ artist, settings, scrollRootRef, hidden, onBack, on
             <CachedCover url={summary.img} fallback={<UserRound size={32} />} />
           </div>
           <div>
-            <p>{providerNames[summary.source]}</p>
+            <p>{source.name || musicSourceName(summary)}</p>
             <h2 id="artist-name">{summary.name}</h2>
             {metadata && <p>{metadata}</p>}
           </div>

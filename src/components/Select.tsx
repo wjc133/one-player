@@ -1,11 +1,17 @@
 import { Check, ChevronDown } from 'lucide-react'
-import { type CSSProperties, type KeyboardEvent, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import { type CSSProperties, Fragment, type KeyboardEvent, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+
+interface SelectOption<Value extends string> {
+  value: Value
+  label: string
+  group?: string
+}
 
 interface SelectProps<Value extends string> {
   label: string
   value: Value
-  options: readonly { value: Value; label: string }[]
+  options: readonly SelectOption<Value>[]
   onChange: (value: Value) => void
   disabled?: boolean
   variant?: 'player'
@@ -17,8 +23,19 @@ export function Select<Value extends string>({ label, value, options, onChange, 
   const listRef = useRef<HTMLDivElement>(null)
   const searchRef = useRef({ text: '', time: 0 })
   const [position, setPosition] = useState<CSSProperties | null>(null)
-  const [activeIndex, setActiveIndex] = useState(0)
+  const [activeValue, setActiveValue] = useState<Value>()
   const selectedIndex = options.findIndex((option) => option.value === value)
+  const highlightedIndex = options.findIndex((option) => option.value === activeValue)
+  const activeIndex = highlightedIndex === -1 ? Math.max(0, selectedIndex) : highlightedIndex
+  const groups = options.reduce<Array<{ label?: string; startIndex: number; options: SelectOption<Value>[] }>>(
+    (groups, option, index) => {
+      const last = groups[groups.length - 1]
+      if (last && last.label === option.group) last.options.push(option)
+      else groups.push({ label: option.group, startIndex: index, options: [option] })
+      return groups
+    },
+    [],
+  )
   const unavailable = disabled || options.length === 0
   const open = position !== null && !unavailable
   const listId = `${id}-options`
@@ -29,15 +46,18 @@ export function Select<Value extends string>({ label, value, options, onChange, 
     if (!rect) return
     const below = window.innerHeight - rect.bottom - 12
     const above = rect.top - 12
-    const opensUp = below < Math.min(240, options.length * 34 + 10) && above > below
-    const width = Math.min(Math.max(rect.width, 124), window.innerWidth - 16)
-    setActiveIndex(Math.max(0, index))
+    const headingCount = groups.filter(({ label }) => label).length
+    const maxHeight = headingCount ? 352 : 240
+    const opensUp = below < Math.min(maxHeight, options.length * 34 + headingCount * 28 + 10) && above > below
+    const width = Math.min(Math.max(rect.width, headingCount ? 176 : 124), window.innerWidth - 16)
+    const left = headingCount ? rect.right - width : rect.left
+    setActiveValue(options[Math.max(0, index)]?.value)
     setPosition({
       top: opensUp ? undefined : rect.bottom + 4,
       bottom: opensUp ? window.innerHeight - rect.top + 4 : undefined,
-      left: Math.max(8, Math.min(rect.left, window.innerWidth - width - 8)),
+      left: Math.max(8, Math.min(left, window.innerWidth - width - 8)),
       width,
-      maxHeight: Math.min(240, opensUp ? above : below),
+      maxHeight: Math.min(maxHeight, opensUp ? above : below),
     })
   }
 
@@ -54,8 +74,8 @@ export function Select<Value extends string>({ label, value, options, onChange, 
 
   useLayoutEffect(() => {
     if (!open) return
-    listRef.current?.children[activeIndex]?.scrollIntoView({ block: 'nearest' })
-  }, [activeIndex, open])
+    document.getElementById(`${id}-option-${activeIndex}`)?.scrollIntoView({ block: 'nearest' })
+  }, [activeIndex, id, open])
 
   useEffect(() => {
     if (!open) return
@@ -129,7 +149,7 @@ export function Select<Value extends string>({ label, value, options, onChange, 
       }
     }
     event.preventDefault()
-    if (open) setActiveIndex(nextIndex)
+    if (open) setActiveValue(options[nextIndex]?.value)
     else show(nextIndex)
   }
 
@@ -168,21 +188,33 @@ export function Select<Value extends string>({ label, value, options, onChange, 
           className={`select-options${variantClass}`}
           style={position}
         >
-          {options.map((option, index) => (
-            <div
-              key={option.value}
-              id={optionId(index)}
-              role="option"
-              aria-selected={option.value === value}
-              className={index === activeIndex ? 'active' : undefined}
-              onMouseMove={() => setActiveIndex(index)}
-              onMouseDown={(event) => event.preventDefault()}
-              onClick={() => choose(index)}
-            >
-              <span>{option.label}</span>
-              {option.value === value && <Check size={14} aria-hidden="true" />}
-            </div>
-          ))}
+          {groups.map((group) => {
+            const rows = group.options.map((option, offset) => {
+              const index = group.startIndex + offset
+              return (
+                <div
+                  key={option.value}
+                  id={optionId(index)}
+                  role="option"
+                  aria-selected={option.value === value}
+                  className={index === activeIndex ? 'active' : undefined}
+                  onMouseMove={() => setActiveValue(option.value)}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => choose(index)}
+                >
+                  <span>{option.label}</span>
+                  {option.value === value && <Check size={14} aria-hidden="true" />}
+                </div>
+              )
+            })
+            const key = group.options[0].value
+            return group.label ? (
+              <div className="select-group" key={key} role="group" aria-label={group.label}>
+                <span className="select-group-label" aria-hidden="true">{group.label}</span>
+                {rows}
+              </div>
+            ) : <Fragment key={key}>{rows}</Fragment>
+          })}
         </div>,
         triggerRef.current?.closest('[role="dialog"]') ?? document.body,
       )}
