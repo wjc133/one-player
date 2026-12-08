@@ -12,7 +12,7 @@ export interface SynologyProfile {
 
 type LoginResult = { status: 'connected' } | { status: 'otp'; challenge?: string; message: string }
 type SynologyError = { message: string; expired?: boolean }
-type Operation = 'search' | 'songs' | 'albums' | 'lyrics' | 'rating' | 'playlists' | 'playlist'
+type Operation = 'search' | 'songs' | 'albums' | 'lyrics' | 'playlists' | 'playlist'
   | 'createPlaylist' | 'renamePlaylist' | 'deletePlaylist' | 'updateSongs'
 type Params = Record<string, string | number | boolean>
 
@@ -40,7 +40,6 @@ interface Song {
   additional?: {
     song_tag?: { album?: string; album_artist?: string; artist?: string; disc?: number; track?: number }
     song_audio?: { container?: string; codec?: string; duration?: number; bitrate?: number; filesize?: number; bitdepth?: number }
-    song_rating?: { rating?: number }
   }
 }
 
@@ -70,7 +69,7 @@ export interface SynologyPlaylist {
 }
 
 const pageSize = 30
-const songFields = 'song_tag,song_audio,song_rating'
+const songFields = 'song_tag,song_audio'
 const pagination = (page: number, limit = pageSize) => ({ offset: (page - 1) * limit, limit })
 const pages = (total: number | undefined, count: number, page: number, limit = pageSize) =>
   Number.isFinite(Number(total)) ? Math.max(1, Math.ceil(Number(total) / limit)) : page + Number(count === limit)
@@ -94,7 +93,7 @@ const nasAlbum = (id: string, item: NasAlbum): AlbumSummary[] => {
 
 function nasTrack(id: string, song: Song): MusicTrack[] {
   if (!song.id) return []
-  const { song_audio: audio, song_tag: tag, song_rating: rating } = song.additional ?? {}
+  const { song_audio: audio, song_tag: tag } = song.additional ?? {}
   const rawExtension = song.path?.split('.').at(-1)?.toLowerCase()
     || (audio?.container || audio?.codec || '').toLowerCase()
   const transcode = song.id.includes('_v_') || !['mp3', 'm4a', 'aac', 'flac', 'wav'].includes(rawExtension)
@@ -122,7 +121,7 @@ function nasTrack(id: string, song: Song): MusicTrack[] {
     _types: { [quality]: { size } },
     typeUrl: {},
     ext: extension,
-    synology: { connectionId: id, albumArtist, rating: Number(rating?.rating) || 0 },
+    synology: { connectionId: id, albumArtist },
   }]
 }
 
@@ -155,7 +154,7 @@ export function createSynologySource(profile: SynologyProfile, expire: () => voi
       }>
     }>('playlist', {
       id: playlist.id, library: playlist.library ?? 'all', songs_offset: offset, songs_limit: limit,
-      additional: 'songs_song_tag,songs_song_audio,songs_song_rating', sort_direction: 'ASC',
+      additional: 'songs_song_tag,songs_song_audio', sort_direction: 'ASC',
     })
     const item = raw.playlists?.[0]
     if (!item && !raw.songs) throw new Error('Audio Station 未返回该歌单')
@@ -255,8 +254,7 @@ export function createSynologySource(profile: SynologyProfile, expire: () => voi
       }
       await request('updateSongs', { id: playlist.id, offset: start, limit: count, songs: suffix.songs.slice(1).map(({ id }) => id).join(',') })
     },
-    setRating: (track: MusicTrack, rating: number) => request('rating', { id: String(track.songmid), rating }),
-  } satisfies MusicSource & Record<'browseSongs' | 'checkSession' | 'playlists' | 'playlist' | 'createPlaylist' | 'renamePlaylist' | 'deletePlaylist' | 'addSong' | 'removeSong' | 'setRating', unknown>
+  } satisfies MusicSource & Record<'browseSongs' | 'checkSession' | 'playlists' | 'playlist' | 'createPlaylist' | 'renamePlaylist' | 'deletePlaylist' | 'addSong' | 'removeSong', unknown>
 }
 
 export type SynologySource = ReturnType<typeof createSynologySource>

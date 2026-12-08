@@ -1,4 +1,4 @@
-import { Disc3, ListMusic, Music2, Plus, Search, X } from 'lucide-react'
+import { Disc3, HardDrive, ListMusic, Music2, Plus, Search, X } from 'lucide-react'
 import { type MouseEvent, useEffect, useMemo, useRef, useState } from 'react'
 import type { PlayList } from '../types'
 import { CachedCover } from './CachedCover'
@@ -7,6 +7,7 @@ interface LibraryNavigationProps {
   playlists: PlayList[]
   activeId: string
   albumCollectionId: string
+  nasLibraryId?: string
   onSelect: (id: string) => void
   onCreate: () => void
   onContextMenu: (playlistId: string, event: MouseEvent<HTMLButtonElement>) => void
@@ -16,6 +17,7 @@ export function LibraryNavigation({
   playlists,
   activeId,
   albumCollectionId,
+  nasLibraryId,
   onSelect,
   onCreate,
   onContextMenu,
@@ -41,6 +43,16 @@ export function LibraryNavigation({
         <Disc3 size={18} />
         <span>专辑收藏</span>
       </button>
+      {nasLibraryId && (
+        <button
+          className={`library-album-entry ${activeId === nasLibraryId ? 'active' : ''}`}
+          onClick={() => onSelect(nasLibraryId)}
+          aria-current={activeId === nasLibraryId ? 'page' : undefined}
+        >
+          <HardDrive size={18} />
+          <span>群晖音乐库</span>
+        </button>
+      )}
       <div className="library-navigation-heading">
         <span>歌单</span>
         <button className="icon-button" onClick={onCreate} aria-label="新建歌单" title="新建歌单">

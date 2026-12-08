@@ -1,6 +1,6 @@
 [package]
 name = "one-player"
-version = "0.7.0"
+version = "0.7.1"
 description = "A focused Tauri 2 music player with LX custom source compatibility"
 authors = ["One Player Contributors"]
 license = "MIT"
@@ -27,7 +27,7 @@ image = { version = "0.25.10", default-features = false, features = ["jpeg", "pn
 lofty = "0.22"
 plist = "1"
 regex = "1.11"
-reqwest = { version = "0.12", default-features = false, features = ["brotli", "deflate", "gzip", "json", "multipart", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["brotli", "cookies", "deflate", "gzip", "json", "multipart", "rustls-tls"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

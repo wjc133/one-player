@@ -3,7 +3,7 @@ use std::{
     convert::Infallible,
     net::Ipv4Addr,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use futures_util::stream;
@@ -15,7 +15,10 @@ use hyper::{
     Method, Request, Response, StatusCode,
 };
 use hyper_util::rt::TokioIo;
-use reqwest::{Client, RequestBuilder, Url};
+use reqwest::{
+    cookie::{CookieStore, Jar},
+    Client, RequestBuilder, Url,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tauri::State;
@@ -23,7 +26,7 @@ use tokio::{net::TcpListener, sync::OnceCell};
 use uuid::Uuid;
 
 const AUTH: &str = "SYNO.API.Auth";
-const SESSION: &str = "AudioStation";
+const SESSION: &str = "audiostation";
 const SEARCH: &str = "SYNO.AudioStation.Search";
 const SONG: &str = "SYNO.AudioStation.Song";
 const ALBUM: &str = "SYNO.AudioStation.Album";
@@ -32,10 +35,12 @@ const LYRICS: &str = "SYNO.AudioStation.Lyrics";
 const COVER: &str = "SYNO.AudioStation.Cover";
 const STREAM: &str = "SYNO.AudioStation.Stream";
 const API_INFO_QUERY: &str = "SYNO.API.Auth,SYNO.AudioStation.Search,SYNO.AudioStation.Song,SYNO.AudioStation.Album,SYNO.AudioStation.Playlist,SYNO.AudioStation.Lyrics,SYNO.AudioStation.Cover,SYNO.AudioStation.Stream";
+const OTP_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Default)]
 pub struct Synology {
     sessions: Arc<Mutex<HashMap<String, Session>>>,
+    pending_logins: Mutex<HashMap<String, PendingLogin>>,
     media_port: OnceCell<u16>,
 }
 
@@ -73,21 +78,71 @@ struct ApiInfo {
 struct Nas {
     base: Url,
     client: Client,
+    cookies: Arc<Jar>,
     apis: Arc<HashMap<String, ApiInfo>>,
+}
+
+#[derive(Clone)]
+struct PendingLogin {
+    nas: Nas,
+    account: String,
+    allow_invalid_certificate: bool,
+    challenge: String,
+    token: Option<String>,
+    expires_at: Instant,
+}
+
+enum SignIn {
+    Ready(Session),
+    Otp(Option<String>),
 }
 
 #[derive(Clone)]
 struct Session {
     nas: Nas,
-    sid: String,
+    sid: Option<String>,
     token: String,
     media_key: String,
+    catalog: CatalogAccess,
+}
+
+#[derive(Clone, Copy)]
+struct CatalogAccess {
+    post: bool,
+    library: &'static str,
+}
+
+const CATALOG_ACCESS: [CatalogAccess; 3] = [
+    CatalogAccess {
+        post: true,
+        library: "all",
+    },
+    CatalogAccess {
+        post: false,
+        library: "all",
+    },
+    CatalogAccess {
+        post: false,
+        library: "shared",
+    },
+];
+
+impl CatalogAccess {
+    fn label(self) -> String {
+        format!(
+            "{} library={}",
+            if self.post { "POST" } else { "GET" },
+            self.library
+        )
+    }
 }
 
 #[derive(Debug, Serialize)]
 pub struct ApiError {
     message: String,
     expired: bool,
+    #[serde(skip)]
+    code: Option<u64>,
 }
 
 impl From<String> for ApiError {
@@ -95,6 +150,7 @@ impl From<String> for ApiError {
         Self {
             message,
             expired: false,
+            code: None,
         }
     }
 }
@@ -166,9 +222,9 @@ fn result(value: Value) -> Result<Value, ApiError> {
     let code = value["error"]["code"].as_u64().unwrap_or_default();
     let expired = matches!(code, 106 | 107 | 119);
     let message = match code {
-        105 => "当前账号没有权限执行此操作",
+        105 => "DSM 拒绝当前会话访问此接口",
         106 | 107 | 119 => "Audio Station 会话已过期，请重新连接",
-        400 => "DSM 登录失败，请检查账号和密码",
+        400 => "请检查账号和密码",
         401 => "该 DSM 账号已停用",
         402 => "DSM 拒绝该账号登录",
         403 => "DSM 需要二次验证",
@@ -178,15 +234,18 @@ fn result(value: Value) -> Result<Value, ApiError> {
     Err(ApiError {
         message: format!("{message}（{code}）"),
         expired,
+        code: Some(code),
     })
 }
 
 impl Nas {
     async fn discover(login: &Login) -> Result<Self, String> {
         let base = base_url(&login.address)?;
+        let cookies = Arc::new(Jar::default());
         let client = Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
+            .cookie_provider(cookies.clone())
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(25))
             .danger_accept_invalid_certs(login.allow_invalid_certificate)
@@ -213,7 +272,21 @@ impl Nas {
         Ok(Self {
             base,
             client,
+            cookies,
             apis: Arc::new(apis),
+        })
+    }
+
+    fn has_session_cookie(&self, url: &Url) -> bool {
+        self.cookies.cookies(url).is_some_and(|header| {
+            header.to_str().is_ok_and(|cookies| {
+                cookies.split(';').any(|cookie| {
+                    cookie
+                        .trim()
+                        .strip_prefix("id=")
+                        .is_some_and(|value| !value.is_empty())
+                })
+            })
         })
     }
 
@@ -233,25 +306,18 @@ impl Nas {
     }
 }
 
-async fn sign_in(nas: &Nas, login: &Login) -> Result<Result<Session, LoginResult>, String> {
+async fn sign_in(nas: &Nas, login: &Login, otp_token: Option<String>) -> Result<SignIn, String> {
     let (url, version) = nas.endpoint(AUTH, 6, "")?;
+    let password = otp_token.as_deref().unwrap_or(&login.password);
     let mut form = vec![
         ("api", AUTH.to_string()),
         ("version", version.to_string()),
         ("method", "login".into()),
         ("session", SESSION.into()),
-        ("format", "sid".into()),
+        ("format", "cookie".into()),
         ("enable_syno_token", "yes".into()),
         ("account", login.account.trim().into()),
-        (
-            "passwd",
-            login
-                .challenge
-                .as_ref()
-                .filter(|value| !value.is_empty())
-                .unwrap_or(&login.password)
-                .clone(),
-        ),
+        ("passwd", password.into()),
     ];
     if let Some(otp) = login.otp.as_deref().filter(|value| !value.is_empty()) {
         if otp.len() != 6 || !otp.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -261,7 +327,7 @@ async fn sign_in(nas: &Nas, login: &Login) -> Result<Result<Session, LoginResult
     }
     let response = envelope(
         nas.client
-            .post(url)
+            .post(url.clone())
             .timeout(Duration::from_secs(30))
             .form(&form),
     )
@@ -279,29 +345,28 @@ async fn sign_in(nas: &Nas, login: &Login) -> Result<Result<Session, LoginResult
         {
             return Err("该 DSM 账号未提供验证码方式，请在 Secure SignIn 中启用 OTP 后重试".into());
         }
-        return Ok(Err(LoginResult::Otp {
-            challenge: details["token"]
+        return Ok(SignIn::Otp(
+            details["token"]
                 .as_str()
+                .filter(|token| !token.is_empty())
                 .map(str::to_owned)
-                .or_else(|| login.challenge.clone()),
-            message: if login.otp.is_some() {
-                "验证码无效或已过期，请重试"
-            } else {
-                ""
-            }
-            .into(),
-        }));
+                .or(otp_token),
+        ));
     }
     let data = result(response).map_err(|error| error.message)?;
     let sid = data["sid"]
         .as_str()
         .filter(|sid| !sid.is_empty())
-        .ok_or("DSM 登录未返回会话")?;
-    Ok(Ok(Session {
+        .map(str::to_owned);
+    if sid.is_none() && !nas.has_session_cookie(&url) {
+        return Err("DSM 登录未返回会话".into());
+    }
+    Ok(SignIn::Ready(Session {
         nas: nas.clone(),
-        sid: sid.into(),
+        sid,
         token: data["synotoken"].as_str().unwrap_or_default().into(),
         media_key: Uuid::new_v4().simple().to_string(),
+        catalog: CATALOG_ACCESS[0],
     }))
 }
 
@@ -318,8 +383,10 @@ impl Session {
             ("api", api.into()),
             ("version", version.to_string()),
             ("method", method.into()),
-            ("_sid", self.sid.clone()),
         ];
+        if let Some(sid) = &self.sid {
+            query.push(("_sid", sid.clone()));
+        }
         if !self.token.is_empty() {
             query.push(("SynoToken", self.token.clone()));
         }
@@ -331,13 +398,26 @@ impl Session {
         api: &str,
         version: u32,
         method: &str,
-        params: Map<String, Value>,
-        write: bool,
+        mut params: Map<String, Value>,
+        mut post: bool,
     ) -> Result<Value, ApiError> {
+        if method == "list" && matches!(api, SEARCH | SONG | ALBUM) {
+            if params.get("library").is_some_and(|value| value == "all") {
+                params.insert("library".into(), Value::from(self.catalog.library));
+            }
+            if api != SEARCH {
+                post = self.catalog.post;
+            }
+        }
         let (url, mut query) = self.request(api, version, method, "")?;
         let params = params
             .iter()
-            .filter(|(key, _)| !query.iter().any(|(reserved, _)| reserved == key))
+            .filter(|(key, _)| {
+                !matches!(
+                    key.as_str(),
+                    "api" | "version" | "method" | "_sid" | "SynoToken"
+                )
+            })
             .map(|(key, value)| {
                 (
                     key.as_str(),
@@ -349,12 +429,59 @@ impl Session {
             })
             .collect::<Vec<_>>();
         query.extend(params);
-        let request = if write {
+        let request = if post {
             self.nas.client.post(url).form(&query)
         } else {
             self.nas.client.get(url).query(&query)
         };
         result(envelope(request.timeout(Duration::from_secs(30))).await?)
+    }
+
+    async fn verify_catalog(&mut self) -> Result<(), String> {
+        let mut rejected = Vec::new();
+        let mut can_request_token = self.token.is_empty();
+        for catalog in CATALOG_ACCESS {
+            self.catalog = catalog;
+            let params = Map::from_iter([
+                ("limit".into(), Value::from(1)),
+                ("offset".into(), Value::from(0)),
+                ("library".into(), Value::from("all")),
+            ]);
+            let mut outcome = self
+                .call(SONG, 3, "list", params.clone(), catalog.post)
+                .await;
+            if can_request_token && outcome.as_ref().is_err_and(|error| error.code == Some(105)) {
+                can_request_token = false;
+                if let Ok(data) = self.call(AUTH, 6, "token", Map::new(), false).await {
+                    if let Some(token) =
+                        data["synotoken"].as_str().filter(|token| !token.is_empty())
+                    {
+                        self.token = token.into();
+                        outcome = self.call(SONG, 3, "list", params, catalog.post).await;
+                    }
+                }
+            }
+            match outcome {
+                Ok(data) if data["songs"].is_array() => return Ok(()),
+                Ok(_) => return Err("Audio Station 返回了无效的曲库数据".into()),
+                Err(error) if error.code == Some(105) => rejected.push(catalog.label()),
+                Err(error) => {
+                    return Err(format!("Song.list {}：{}", catalog.label(), error.message))
+                }
+            }
+        }
+        let credential = if self.sid.is_some() { "SID" } else { "Cookie" };
+        let token_status = if self.token.is_empty() {
+            "未取得 SynoToken"
+        } else {
+            "已取得 SynoToken"
+        };
+        Err(format!(
+            "Audio Station 拒绝 Song.list（105，{}，{}，{}）",
+            credential,
+            token_status,
+            rejected.join(" / ")
+        ))
     }
 }
 
@@ -368,18 +495,75 @@ pub async fn connect_synology(
 
 impl Synology {
     async fn connect(&self, login: Login) -> Result<LoginResult, String> {
-        let nas = Nas::discover(&login).await?;
-        let session = match sign_in(&nas, &login).await? {
-            Ok(session) => session,
-            Err(challenge) => return Ok(challenge),
+        let pending = {
+            let mut logins = self
+                .pending_logins
+                .lock()
+                .map_err(|_| "无法读取 DSM 验证状态")?;
+            logins.retain(|_, pending| pending.expires_at > Instant::now());
+            if login.challenge.is_some() {
+                logins.get(&login.id).cloned()
+            } else {
+                logins.remove(&login.id);
+                None
+            }
         };
-        let validation = Map::from_iter([
-            ("limit".into(), Value::from(1)),
-            ("library".into(), Value::from("all")),
-        ]);
-        if let Err(error) = session.call(SONG, 3, "list", validation, true).await {
+        let (nas, otp_token) = if let Some(challenge) = &login.challenge {
+            let base = base_url(&login.address)?;
+            let pending = pending
+                .filter(|pending| {
+                    &pending.challenge == challenge
+                        && pending.nas.base == base
+                        && pending.account == login.account.trim()
+                        && pending.allow_invalid_certificate == login.allow_invalid_certificate
+                })
+                .ok_or("DSM 验证已失效，请返回登录后重新发起验证")?;
+            (pending.nas, pending.token)
+        } else {
+            (Nas::discover(&login).await?, None)
+        };
+        let mut session = match sign_in(&nas, &login, otp_token)
+            .await
+            .map_err(|error| format!("DSM 登录失败：{error}"))?
+        {
+            SignIn::Ready(session) => {
+                self.pending_logins
+                    .lock()
+                    .map_err(|_| "无法清除 DSM 验证状态")?
+                    .remove(&login.id);
+                session
+            }
+            SignIn::Otp(token) => {
+                let challenge = Uuid::new_v4().to_string();
+                self.pending_logins
+                    .lock()
+                    .map_err(|_| "无法保存 DSM 验证状态")?
+                    .insert(
+                        login.id,
+                        PendingLogin {
+                            nas,
+                            account: login.account.trim().into(),
+                            allow_invalid_certificate: login.allow_invalid_certificate,
+                            challenge: challenge.clone(),
+                            token,
+                            expires_at: Instant::now() + OTP_TIMEOUT,
+                        },
+                    );
+                return Ok(LoginResult::Otp {
+                    challenge: Some(challenge),
+                    message: if login.otp.is_some() {
+                        "验证码无效或已过期，请重试".into()
+                    } else {
+                        String::new()
+                    },
+                });
+            }
+        };
+        if let Err(error) = session.verify_catalog().await {
             logout(&session).await;
-            return Err(error.message);
+            return Err(format!(
+                "DSM 登录成功，但读取 Audio Station 音乐库失败：{error}"
+            ));
         }
         let previous = self
             .sessions
@@ -407,6 +591,11 @@ async fn logout(session: &Session) {
 
 #[tauri::command]
 pub async fn disconnect_synology(state: State<'_, Synology>, id: String) -> Result<(), String> {
+    state
+        .pending_logins
+        .lock()
+        .map_err(|_| "无法清除 DSM 验证状态")?
+        .remove(&id);
     let session = state
         .sessions
         .lock()
@@ -424,7 +613,6 @@ fn api_operation(operation: &str) -> Option<(&'static str, u32, &'static str, bo
         "songs" => (SONG, 3, "list", true),
         "albums" => (ALBUM, 3, "list", true),
         "lyrics" => (LYRICS, 2, "getlyrics", false),
-        "rating" => (SONG, 3, "setrating", true),
         "playlists" => (PLAYLIST, 3, "list", false),
         "playlist" => (PLAYLIST, 3, "getinfo", false),
         "createPlaylist" => (PLAYLIST, 2, "create", true),
@@ -462,6 +650,7 @@ impl Synology {
             .ok_or(ApiError {
                 message: "请在音源设置中连接对应的群晖 NAS".into(),
                 expired: true,
+                code: None,
             })
     }
 
@@ -609,7 +798,7 @@ async fn serve_media(
         query.push(("format", "mp3".into()));
     }
     if api == COVER {
-        query.push(("library", "all".into()));
+        query.push(("library", session.catalog.library.into()));
     }
     let mut upstream = session
         .nas
@@ -737,6 +926,12 @@ mod tests {
         let params: HashMap<_, _> = url.query_pairs().into_owned().collect();
         let param = |name: &str| params.get(name).map(String::as_str).unwrap_or("");
         assert!(parts.uri.path().starts_with("/dsm/webapi/"));
+        let cookie = parts
+            .headers
+            .get(header::COOKIE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("");
+        let mut set_cookie = None;
         let response = match (param("api"), param("method")) {
             ("SYNO.API.Info", "query") => json!({"success":true,"data":{
                 (AUTH):{"path":"entry.cgi","minVersion":1,"maxVersion":7},
@@ -747,33 +942,84 @@ mod tests {
             }}),
             (AUTH, "login") => {
                 assert_eq!(parts.method, Method::POST);
-                assert_eq!(param("format"), "sid");
+                assert_eq!(param("format"), "cookie");
                 assert_eq!(param("enable_syno_token"), "yes");
+                if param("session") != "audiostation" {
+                    return Ok(Response::builder()
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Full::new(Bytes::from_static(
+                            br#"{"success":false,"error":{"code":105}}"#,
+                        )))
+                        .unwrap());
+                }
                 match (param("passwd"), param("otp_code")) {
                     ("first-password", "") => {
+                        set_cookie = Some("otp_context=first; Path=/dsm/webapi; HttpOnly");
                         json!({"success":false,"error":{"code":403,"errors":{"token":"otp-challenge","types":[{"type":"otp"}]}}})
                     }
                     ("otp-challenge", "123456") => json!({"success":false,"error":{"code":404}}),
-                    ("otp-challenge", "246810") => {
+                    ("otp-challenge", "246810") if cookie.contains("otp_context=first") => {
+                        set_cookie = Some("id=private-sid-one; Path=/dsm/webapi; HttpOnly");
                         json!({"success":true,"data":{"sid":"private-sid-one","synotoken":"private-token"}})
                     }
+                    ("otp-challenge", "246810") | ("auth-denied-password", _) => {
+                        json!({"success":false,"error":{"code":105}})
+                    }
                     ("second-password", "") => {
+                        assert!(cookie.is_empty());
                         json!({"success":true,"data":{"sid":"private-sid-two"}})
+                    }
+                    ("cookie-only-password", "") => {
+                        set_cookie = Some("id=cookie-only; Path=/dsm/webapi; HttpOnly");
+                        json!({"success":true,"data":{}})
+                    }
+                    ("library-denied-password", "") => {
+                        json!({"success":true,"data":{"sid":"library-denied"}})
                     }
                     _ => panic!("unexpected login payload"),
                 }
             }
+            (AUTH, "logout") => {
+                assert_eq!(param("session"), SESSION);
+                assert!(param("_sid") == "library-denied" || cookie.contains("id=private-sid-one"));
+                json!({"success":true})
+            }
+            (AUTH, "token") => {
+                assert_eq!(parts.method, Method::GET);
+                if cookie.contains("id=cookie-only") {
+                    json!({"success":true,"data":{"synotoken":"recovered-token"}})
+                } else {
+                    json!({"success":false,"error":{"code":103}})
+                }
+            }
             (SONG, "list") => {
-                assert_eq!(parts.method, Method::POST);
-                assert_eq!(param("limit"), "1");
-                assert!(matches!(
-                    param("_sid"),
-                    "private-sid-one" | "private-sid-two"
-                ));
+                let standard = parts.method == Method::POST && param("library") == "all";
+                let otp = cookie.contains("id=private-sid-one")
+                    && param("_sid") == "private-sid-one"
+                    && param("SynoToken") == "private-token";
+                let cookie_only = cookie.contains("id=cookie-only")
+                    && param("_sid").is_empty()
+                    && param("SynoToken") == "recovered-token";
+                let shared = cookie.is_empty()
+                    && param("_sid") == "private-sid-two"
+                    && parts.method == Method::GET
+                    && param("library") == "shared";
+                if (standard && (otp || cookie_only)) || shared {
+                    json!({"success":true,"data":{"songs":[]}})
+                } else {
+                    json!({"success":false,"error":{"code":105}})
+                }
+            }
+            (SEARCH, "list") => {
+                assert_eq!(parts.method, Method::GET);
+                assert_eq!(param("library"), "shared");
+                assert_eq!(param("_sid"), "private-sid-two");
+                assert_eq!(param("keyword"), "Blue Train");
                 json!({"success":true,"data":{"songs":[]}})
             }
             (PLAYLIST, "updatesongs") => {
                 assert_eq!(parts.method, Method::POST);
+                assert!(cookie.contains("id=private-sid-one"));
                 assert_eq!(param("_sid"), "private-sid-one");
                 assert_eq!(param("SynoToken"), "private-token");
                 assert_eq!(param("id"), "playlist_personal_normal/19");
@@ -786,6 +1032,7 @@ mod tests {
             }
             (STREAM, "stream") => {
                 assert_eq!(param("id"), "music_1");
+                assert!(cookie.contains("id=private-sid-one"));
                 assert_eq!(param("_sid"), "private-sid-one");
                 assert_eq!(param("SynoToken"), "private-token");
                 assert_eq!(parts.headers[header::RANGE], "bytes=0-3");
@@ -799,8 +1046,11 @@ mod tests {
             }
             _ => panic!("unexpected DSM API"),
         };
-        Ok(Response::builder()
-            .header(header::CONTENT_TYPE, "application/json")
+        let mut reply = Response::builder().header(header::CONTENT_TYPE, "application/json");
+        if let Some(cookie) = set_cookie {
+            reply = reply.header(header::SET_COOKIE, cookie);
+        }
+        Ok(reply
             .body(Full::new(Bytes::from(response.to_string())))
             .unwrap())
     }
@@ -834,6 +1084,7 @@ mod tests {
                 else {
                     panic!("expected OTP challenge");
                 };
+                assert_ne!(challenge.as_deref(), Some("otp-challenge"));
                 assert!(sources.session("first").is_err());
                 let LoginResult::Otp { challenge, message } = sources
                     .connect(make_login(
@@ -863,6 +1114,35 @@ mod tests {
                 assert!(matches!(
                     sources
                         .connect(make_login("second", "second-password", None, None))
+                        .await
+                        .unwrap(),
+                    LoginResult::Connected
+                ));
+                let shared = sources.session("second").unwrap();
+                assert!(!shared.catalog.post);
+                assert_eq!(shared.catalog.library, "shared");
+                let (api, version, method, post) = api_operation("search").unwrap();
+                shared
+                    .call(
+                        api,
+                        version,
+                        method,
+                        Map::from_iter([
+                            ("library".into(), json!("all")),
+                            ("keyword".into(), json!("Blue Train")),
+                        ]),
+                        post,
+                    )
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    sources
+                        .connect(make_login(
+                            "cookie-only",
+                            "cookie-only-password",
+                            None,
+                            None
+                        ))
                         .await
                         .unwrap(),
                     LoginResult::Connected
@@ -914,6 +1194,37 @@ mod tests {
                 );
                 assert!(sources.session("first").is_err());
                 assert!(sources.session("second").is_ok());
+
+                let Err(error) = sources
+                    .connect(make_login(
+                        "auth-denied",
+                        "auth-denied-password",
+                        None,
+                        None,
+                    ))
+                    .await
+                else {
+                    panic!("expected DSM auth error");
+                };
+                assert!(error.starts_with("DSM 登录失败"));
+                assert!(error.contains("105"));
+
+                let Err(error) = sources
+                    .connect(make_login(
+                        "library-denied",
+                        "library-denied-password",
+                        None,
+                        None,
+                    ))
+                    .await
+                else {
+                    panic!("expected Audio Station access error");
+                };
+                assert!(error.starts_with("DSM 登录成功，但读取 Audio Station 音乐库失败"));
+                assert!(error.contains("Song.list"));
+                assert!(error.contains("GET library=shared"));
+                assert!(error.contains("105"));
+                assert!(sources.session("library-denied").is_err());
             });
     }
 

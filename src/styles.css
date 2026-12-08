@@ -2751,7 +2751,7 @@ div.update-notes :is(h4, h5, h6) {
 
 .nas-track-list li {
   display: grid;
-  grid-template-columns: 34px 42px minmax(0, 1fr) auto 34px 34px;
+  grid-template-columns: 34px minmax(0, 1fr) repeat(2, 34px);
   align-items: center;
   gap: 12px;
   min-height: 63px;
@@ -2760,29 +2760,23 @@ div.update-notes :is(h4, h5, h6) {
 }
 
 .nas-track-list.editable li {
-  grid-template-columns: 34px 42px minmax(0, 1fr) auto repeat(3, 34px);
+  grid-template-columns: 34px minmax(0, 1fr) repeat(3, 34px);
 }
 
 .nas-track-cover {
   width: 42px;
   height: 42px;
+  flex: 0 0 42px;
   border-radius: 8px;
   background: var(--panel-soft);
 }
 
-.nas-track-title {
-  display: grid;
-  gap: 4px;
+.nas-track-footer {
+  min-height: 1px;
 }
 
-.nas-track-title > * {
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-
-.nas-track-title small {
-  color: var(--muted);
+.nas-track-footer .secondary-button {
+  margin-top: 8px;
 }
 
 .secondary-button {

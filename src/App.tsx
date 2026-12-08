@@ -173,12 +173,13 @@ import {
   storeCachedSong,
 } from './lib/tauri'
 
-type View = 'search' | 'library' | 'downloads' | 'walkman' | 'settings' | 'nas'
+type View = 'search' | 'library' | 'downloads' | 'walkman' | 'settings'
 type SettingsTab = 'general' | 'lyrics' | 'sources' | 'updates'
 
 const PLAYER_PAGE_TRANSITION_MS = 520
 const PLAYBACK_FADE_MS = 300
 const ALBUM_COLLECTION_ID = 'favorite-albums'
+const NAS_LIBRARY_ID = 'nas-library'
 const FAVORITE_ALBUMS_STORAGE_KEY = 'one-player:favorite-albums'
 const PLAYBACK_MODE_STORAGE_KEY = 'one-player:playback-mode'
 const LOCAL_AUDIO_EXTENSIONS = ['mp3', 'flac', 'wav', 'ape', 'dsf', 'm4a', 'aac', 'ogg', 'opus', 'aiff', 'aif', 'wv']
@@ -938,7 +939,8 @@ function App() {
   const hasConnectedSource = musicSources.length > 0
   const connectedSourceCount = synology.connected.length + Number(sourceStatus.state === 'ready')
   const showingFavoriteAlbums = activePlaylistId === ALBUM_COLLECTION_ID
-  const activePlaylist = showingFavoriteAlbums
+  const showingNasLibrary = activePlaylistId === NAS_LIBRARY_ID
+  const activePlaylist = showingFavoriteAlbums || showingNasLibrary
     ? null
     : playlists.find((playlist) => playlist.id === activePlaylistId) ?? playlists[0]
   const menuPlaylist = playlists.find((playlist) => playlist.id === playlistMenu?.playlistId)
@@ -2511,7 +2513,6 @@ function App() {
 
   const navItems: Array<{ id: View; label: string; icon: typeof Search }> = [
     { id: 'search', label: '搜索', icon: Search },
-    ...(synology.connected.length || view === 'nas' ? [{ id: 'nas' as const, label: '群晖音乐库', icon: HardDrive }] : []),
     { id: 'library', label: '我的列表', icon: Library },
     { id: 'downloads', label: '下载', icon: Download },
     { id: 'settings', label: '设置', icon: Settings },
@@ -2662,7 +2663,6 @@ function App() {
             {view === 'library' && '我的列表'}
             {view === 'downloads' && '下载管理'}
             {view === 'walkman' && 'WALKMAN 音乐管理'}
-            {view === 'nas' && '群晖音乐库'}
             {view === 'settings' && '偏好设置'}
           </div>
           {selectedProvider && (
@@ -2749,15 +2749,6 @@ function App() {
             />
           )}
 
-          {view === 'nas' && (
-            <SynologyLibrary
-              sources={synology.connected}
-              onConnect={() => { setSettingsTab('sources'); setView('settings') }}
-              onPlay={(track, list) => void playTrack(track, list)}
-              onDownload={requestTrackDownload}
-            />
-          )}
-
           {view === 'library' && (
             <section className="page-section library-page">
               <div className="section-heading">
@@ -2784,8 +2775,9 @@ function App() {
               <div className="library-layout">
                 <LibraryNavigation
                   playlists={playlists}
-                  activeId={showingFavoriteAlbums ? ALBUM_COLLECTION_ID : activePlaylist?.id ?? ''}
+                  activeId={activePlaylist?.id ?? activePlaylistId}
                   albumCollectionId={ALBUM_COLLECTION_ID}
+                  nasLibraryId={synology.connected.length || showingNasLibrary ? NAS_LIBRARY_ID : undefined}
                   onSelect={setActivePlaylistId}
                   onContextMenu={openPlaylistContextMenu}
                   onCreate={() => {
@@ -2829,7 +2821,14 @@ function App() {
                       )}
                     </div>
                   )}
-              {showingFavoriteAlbums ? (
+              {showingNasLibrary ? (
+                <SynologyLibrary
+                  sources={synology.connected}
+                  onConnect={() => { setSettingsTab('sources'); setView('settings') }}
+                  onPlay={(track, list) => void playTrack(track, list)}
+                  onDownload={requestTrackDownload}
+                />
+              ) : showingFavoriteAlbums ? (
                 favoriteAlbums.length ? (
                   <div className="album-grid library-album-grid">
                     {favoriteAlbums.map((savedAlbum) => {

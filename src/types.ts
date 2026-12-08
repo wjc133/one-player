@@ -37,7 +37,7 @@ export interface MusicTrack {
   ext?: string
   isLocalLibrary?: boolean
   downloadKey?: string
-  synology?: { connectionId: string; albumArtist?: string; rating: number }
+  synology?: { connectionId: string; albumArtist?: string }
 }
 
 export interface LocalMusicMetadata {
